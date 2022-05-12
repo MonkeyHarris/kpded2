@@ -664,9 +664,9 @@ static void SV_SpawnServer (const char *server, const char *spawnpoint, server_s
 			static const char *ignore[] = { "cp", "hl", "pv", "rc", "sr", "st", "ty", NULL };
 			for (i=0; ignore[i]; i++)
 				if (!Q_stricmp(sv.configstrings[CS_SKY], ignore[i])) goto skipsky;
-			for (i=0; i<6; i++)
+			for (i=0; i<7; i++)
 			{
-				static const char *env_suf[6] = { "rt", "bk", "lf", "ft", "up", "dn" };
+				static const char *env_suf[7] = { "rt", "bk", "lf", "ft", "up", "dn", "winrefl" };
 				char buf[MAX_QPATH];
 				Com_sprintf(buf, sizeof(buf), "env/%s%s.tga", sv.configstrings[CS_SKY], env_suf[i]);
 				DownloadIndex(buf);
