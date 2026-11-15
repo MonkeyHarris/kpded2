@@ -356,17 +356,11 @@ void Q_ftol2( float f, int *out );
 //and disable some optimizations.
 void _Q_DEBUGBREAKPOINT (void);
 
-typedef union
-{
-	int		i[3];
-	float	f[3];
-} vectorhack_t;
-
 #define DotProduct(x,y)			(x[0]*y[0]+x[1]*y[1]+x[2]*y[2])
 #define VectorSubtract(a,b,c)	(c[0]=a[0]-b[0],c[1]=a[1]-b[1],c[2]=a[2]-b[2])
 #define VectorAdd(a,b,c)		(c[0]=a[0]+b[0],c[1]=a[1]+b[1],c[2]=a[2]+b[2])
 #define VectorCopy(src,dst)		(dst[0]=src[0],dst[1]=src[1],dst[2]=src[2])
-#define FastVectorCopy(src,dst)		*(vectorhack_t *)&(dst) = *(vectorhack_t *)&(src)
+#define FastVectorCopy(src,dst)		memcpy(dst, src, sizeof(vec3_t)); // MH: old vectorhack_t method doesn't work reliably with GCC 6-9
 //#define VectorClear(a)			(a[0]=a[1]=a[2]=0)
 //#define VectorClear(a)			(memset ((&a), 0, sizeof((a))))
 #define VectorClear(a)			*(int *)&(a)[0] = 0, *(int *)&(a)[1] = 0, *(int *)&(a)[2] = 0
@@ -652,7 +646,12 @@ COLLISION DETECTION
 #define	CONTENTS_SLIME			16
 #define	CONTENTS_WATER			32
 #define	CONTENTS_MIST			64
+#if KINGPIN
+#define	CONTENTS_ALPHA			128
+#define	LAST_VISIBLE_CONTENTS	128
+#else
 #define	LAST_VISIBLE_CONTENTS	64
+#endif
 
 // remaining contents are non-visible, and don't eat brushes
 
@@ -705,6 +704,8 @@ COLLISION DETECTION
 #define SURF_SNOW		0x2000000
 #define SURF_TILE		0x4000000
 #define SURF_WOOD		0x8000000
+#define SURF_REFLECT_FAKE	0x10000000		// Ridah, uses fast (fake) reflections
+#define SURF_REFLECT_LIGHT	0x20000000		// Ridah, only reflects SURF_LIGHT surfaces
 #endif
 
 
@@ -718,7 +719,9 @@ COLLISION DETECTION
 #define	MASK_OPAQUE				(CONTENTS_SOLID|CONTENTS_SLIME|CONTENTS_LAVA)
 #define	MASK_SHOT				(CONTENTS_SOLID|CONTENTS_MONSTER|CONTENTS_WINDOW|CONTENTS_DEADMONSTER)
 #define MASK_CURRENT			(CONTENTS_CURRENT_0|CONTENTS_CURRENT_90|CONTENTS_CURRENT_180|CONTENTS_CURRENT_270|CONTENTS_CURRENT_UP|CONTENTS_CURRENT_DOWN)
-
+#if KINGPIN
+#define MASK_ALPHA				(CONTENTS_ALPHA)
+#endif
 
 // gi.BoxEdicts() can return a list of either solid or trigger entities
 // FIXME: eliminate AREA_ distinction?
@@ -984,6 +987,11 @@ typedef struct
 #define EF_PLASMA			0x01000000
 #define EF_TRAP				0x02000000
 
+#if KINGPIN
+#define EF_REFL				0x04000000
+#define	EF_FLAMETHROWER		0x08000000
+#define EF_ANIM_ALLFAST_NEW	0x10000000		// automatically cycle through all frames at 10hz
+#else
 //ROGUE
 #define EF_TRACKER			0x04000000
 #define	EF_DOUBLE			0x08000000
@@ -992,6 +1000,7 @@ typedef struct
 #define EF_HALF_DAMAGE		0x40000000
 #define EF_TRACKERTRAIL		0x80000000
 //ROGUE
+#endif
 
 // entity_state_t->renderfx flags
 #define	RF_MINLIGHT			1		// allways have some light (viewmodel)
@@ -1008,21 +1017,64 @@ typedef struct
 #define	RF_SHELL_GREEN		2048
 #define RF_SHELL_BLUE		4096
 
+#if KINGPIN
+#define RF_REFL_MAP			8192    // (1<<13)
+#define	RF_FACING			16384	// (1<<14)
+#define RF_FACINGUP			32768	// (1<<15)
+// JOSEPH 21-JAN-99
+#define	RF_DIMLIGHT		    (1<<16) // allways draw dim light intensity
+// END JOSEPH
+
+// JOSEPH 20-MAY-99
+// 1 - 16 must check that RF2_PASSLIGHT is not set 
+#define RF2_FLAMESHOOTER		1
+#define RF2_FLAMESHOOTER_MOD	2	
+#define RF2_MODULUS_FRAME		4	// if the frame is higher than the max, just do a MODULUS on it
+#define RF2_8					8
+#define RF2_16					16
+// END JOSEPH
+
+#define RF2_ONLY_PARENTAL_LOCKED			32		// Ridah, this entity is visible only to clients who have the parental lock ENABLED (ie. if a player is gibbed, the body remains in the game, but is only visible to client's who can't see the gibs, since they are parental locked)
+#define RF2_SCALE50			64		// .5
+#define	RF2_SCALE25			128		// .25
+
+#define RF2_MONEYBAG		256		// used for Teamplay, shows a moneybag on the player's back, automatically animated
+#define	RF2_SURF_ALPHA		512
+#define	RF2_DIR_LIGHTS		1024	// Uses new directional lighting code
+#define	RF2_FLAMETHROWER	2048	// client-side flamthrower effects (damage done in game code)
+#define RF2_PASSALPHA		4096
+#define	RF2_NOSHADOW		8192
+#define	RF2_BEAM2			16384
+#define	RF2_PASSLIGHT		32768
+#else
 //ROGUE
 #define RF_IR_VISIBLE		0x00008000		// 32768
 #define	RF_SHELL_DOUBLE		0x00010000		// 65536
 #define	RF_SHELL_HALF_DAM	0x00020000
 #define RF_USE_DISGUISE		0x00040000
 //ROGUE
+#endif
 
 // player_state_t->refdef flags
 #define	RDF_UNDERWATER		1		// warp the screen as apropriate
 #define RDF_NOWORLDMODEL	2		// used for player configuration screen
 
+#if KINGPIN
+#define	RDF_PAUSED			4		// Ridah, so renderer knows if it's paused
+
+// RAFAEL
+#define	RDF_NOLERP			8
+#define RDF_SKINPLUS		16
+#define RDF_SKINPLUSPLUS	32
+
+// JOSEPH 14-JAN-99
+#define RDF_NOWORLDMODELALPHA 64	// used for inventory screen
+#else
 //ROGUE
 #define	RDF_IRGOGGLES		4
 #define RDF_UVGOGGLES		8
 //ROGUE
+#endif
 
 //
 // muzzle flashes / player effects
@@ -1664,8 +1716,33 @@ typedef enum
 {
 	EVENT_NONE,
 	EV_ITEM_RESPAWN,
+#if KINGPIN
+	EV_FOOTSTEP0,
+	EV_FOOTSTEP1,
+	EV_FOOTSTEP2,
+	EV_FOOTSTEP3,
+	EV_FOOTSTEP4,
+	EV_FOOTSTEP5,
+	EV_FOOTSTEP6,
+	EV_FOOTSTEP7,
+	// JOSEPH 26-JAN-99
+	EV_FOOTSTEP8,
+	// END JOSEPH
+	EV_FALLSHORT0,
+	EV_FALLSHORT1,
+	EV_FALLSHORT2,
+	EV_FALLSHORT3,
+	EV_FALLSHORT4,
+	EV_FALLSHORT5,
+	EV_FALLSHORT6,
+	EV_FALLSHORT7,
+	// JOSEPH 26-JAN-99
+	EV_FALLSHORT8,
+	// END JOSEPH
+#else
 	EV_FOOTSTEP,
 	EV_FALLSHORT,
+#endif
 	EV_FALL,
 	EV_FALLFAR,
 	EV_PLAYER_TELEPORT,

@@ -21,6 +21,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qcommon.h"
 
 #if KINGPIN
+#include "../server/server.h"
+
 #define WATERLEVEL_FIX // MH: allow shooting in slightly deeper water
 #define DEADHEIGHT_FIX // MH: fix the bounding box height of dead players
 #endif
@@ -1458,6 +1460,22 @@ static void PM_SnapPosition (void)
 	// try all single bits first
 	const static int jitterbits[8] = {0,4,1,2,3,5,6,7};
 
+#if KINGPIN
+	qboolean fix = false;
+	client_t *cl;
+	for (i = 0, cl = svs.clients; i < maxclients->intvalue; i++, cl++)
+	{
+		if (cl->edict->inuse
+			&& pm->s.origin[0] * 0.125f == cl->edict->s.origin[0]
+			&& pm->s.origin[1] * 0.125f == cl->edict->s.origin[1]
+			&& pm->s.origin[2] * 0.125f == cl->edict->s.origin[2])
+		{
+			fix = cl->has_snapfix;
+			break;
+		}
+	}
+#endif
+
 	// snap velocity to eigths
 	pm->s.velocity[0] = (int)(pml.velocity[0]*8);
 	pm->s.velocity[1] = (int)(pml.velocity[1]*8);
@@ -1465,13 +1483,19 @@ static void PM_SnapPosition (void)
 
 	for (i=0 ; i<3 ; i++)
 	{
-		if (FLOAT_GE_ZERO (pml.origin[i]))
-			sign[i] = 1;
-		else 
-			sign[i] = -1;
-		pm->s.origin[i] = (int)(pml.origin[i]*8);
-		if (pm->s.origin[i]*0.125f == pml.origin[i])
+#if KINGPIN
+		if (fix)
+			pm->s.origin[i] = (int)(pml.origin[i] * 8 + (pml.origin[i] < 0 ? -0.5f : 0.5f)); // MH: round to nearest instead of 0
+		else
+#endif
+			pm->s.origin[i] = (int)(pml.origin[i] * 8);
+		// MH: rounding-agnostic jitter
+		if (pm->s.origin[i] * 0.125f == pml.origin[i])
 			sign[i] = 0;
+		else if (pm->s.origin[i] * 0.125f < pml.origin[i])
+			sign[i] = 1;
+		else
+			sign[i] = -1;
 	}
 	//VectorCopy (pm->s.origin, base);
 	base[0] = pm->s.origin[0];

@@ -501,6 +501,27 @@ void SV_WriteDeltaEntity (const entity_state_t *from, const entity_state_t *to, 
 #endif
 }
 
+// MH: remove entities with number=0 from frame
+static void SV_CleanFrameEntities(client_t *client, client_frame_t *frame)
+{
+	entity_state_t *state;
+	int i, j;
+
+	for (j = i = 0; i < frame->num_entities; i++)
+	{
+		state = &client->entities[(frame->first_entity + i) % client->num_entities];
+		if (!state->number)
+			continue;
+		if (i != j)
+			client->entities[(frame->first_entity + j) % client->num_entities] = *state;
+		j++;
+	}
+
+	frame->num_entities = j;
+	client->next_entities -= i - j;
+	client->invalid_entities += i - j;
+}
+
 /*
 =============
 SV_EmitPacketEntities
@@ -508,7 +529,7 @@ SV_EmitPacketEntities
 Writes a delta update of an entity_state_t list to the message.
 =============
 */
-static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/*from, const client_frame_t *to, sizebuf_t *msg)
+static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/*from, client_frame_t *to, sizebuf_t *msg)
 {
 	const entity_state_t	*oldent;
 	entity_state_t			*newent;
@@ -553,14 +574,8 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 			newnum = 9999;
 		else
 		{
-			newent = &svs.client_entities[(to->first_entity+newindex)%svs.num_client_entities];
+			newent = &cl->entities[(to->first_entity + newindex) % cl->num_entities];
 			newnum = newent->number;
-			// MH: check for removed entity in reduced frame
-			if (!newnum)
-			{
-				newindex++;
-				continue;
-			}
 		}
 
 		if (oldindex >= from_num_entities)
@@ -568,14 +583,8 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 		else
 		{
 			//Com_Printf ("server: its in old entities!\n");
-			oldent = &svs.client_entities[(from->first_entity+oldindex)%svs.num_client_entities];
+			oldent = &cl->entities[(from->first_entity + oldindex) % cl->num_entities];
 			oldnum = oldent->number;
-			// MH: check for removed entity in reduced frame
-			if (!oldnum)
-			{
-				oldindex++;
-				continue;
-			}
 		}
 
 		//don't send player to self
@@ -595,7 +604,7 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 			// and prevents warping
 
 #if KINGPIN
-			SV_WriteDeltaEntity (oldent, newent, false, false, false /*((sv.framenum + newnum) % 20)*/, cl->protocol_version);
+			SV_WriteDeltaEntity (oldent, newent, false, false, false /*((sv.framenum + newnum) % 20)*/, cl->protocol_version); // MH: never use less accurate delta-origins
 #else
 			SV_WriteDeltaEntity (oldent, newent, false, newent->number <= maxclients->intvalue, cl->protocol, cl->protocol_version);
 #endif
@@ -635,6 +644,10 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 	MSG_WriteShort (0);	// end of packetentities
 	MSG_EndWriting (msg);
 
+	// MH: cleanup entities excluded for reduced frame size
+	if (new_entities > cl->new_entities)
+		SV_CleanFrameEntities(cl, to);
+
 	// MH: update new entity limit
 	if (cl->new_entities > new_entities)
 		cl->new_entities = new_entities;
@@ -642,9 +655,9 @@ static void SV_EmitPacketEntities (client_t *cl, const client_frame_t /*@null@*/
 
 #define Vec_RangeCap(x,minv,maxv) \
 do { \
-	if ((x)[0] > (maxv)) (x)[0] = (maxv); else if ((x)[0] < (minv)) x[0] = (minv); \
-	if ((x)[1] > (maxv)) (x)[1] = (maxv); else if ((x)[1] < (minv)) x[1] = (minv); \
-	if ((x)[2] > (maxv)) (x)[2] = (maxv); else if ((x)[2] < (minv)) x[2] = (minv); \
+	if ((x)[0] > (maxv)) (x)[0] = (maxv); else if ((x)[0] < (minv)) (x)[0] = (minv); \
+	if ((x)[1] > (maxv)) (x)[1] = (maxv); else if ((x)[1] < (minv)) (x)[1] = (minv); \
+	if ((x)[2] > (maxv)) (x)[2] = (maxv); else if ((x)[2] < (minv)) (x)[2] = (minv); \
 } while(0)
 
 /*
@@ -912,53 +925,55 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 	if (ps->rdflags != ops->rdflags)
 		pflags |= PS_RDFLAGS;
 
-	if (ps->gunframe != ops->gunframe)
-	{
 #if !KINGPIN
-		if (!client->settings[CLSET_NOGUN] || client->settings[CLSET_RECORDING] || client->demofile)
+	if (!client->settings[CLSET_NOGUN] || client->settings[CLSET_RECORDING] || client->demofile)
 #endif
+	{
+		if (ps->gunframe != ops->gunframe)
 		{
 			pflags |= PS_WEAPONFRAME;
 			if (!enhanced)
+				extraflags |= EPS_GUNANGLES | EPS_GUNOFFSET;
+		}
+		// MH: allow gunangles/gunoffset updates without a gunframe change
+		if (!(extraflags & EPS_GUNANGLES))
+		{
+			if (!Vec_ByteCompare(ps->gunangles, ops->gunangles))
 			{
-				extraflags |= EPS_GUNANGLES|EPS_GUNOFFSET;
-			}
-			else
-			{
-				if (!Vec_RoughCompare (ps->gunangles, ops->gunangles))
+				extraflags |= EPS_GUNANGLES;
+				if (!enhanced)
 				{
-					if (!Vec_ByteCompare (ps->gunangles, ops->gunangles))
-						extraflags |= EPS_GUNANGLES;
-#ifndef NPROFILE
-					else
-						svs.r1q2OptimizedBytes += 3;
-#endif
-				}
-
-				if (!Vec_RoughCompare (ps->gunoffset, ops->gunoffset))
-				{
-					if (!Vec_ByteCompare (ps->gunoffset, ops->gunoffset))
-						extraflags |= EPS_GUNOFFSET;
-#ifndef NPROFILE
-					else
-						svs.r1q2OptimizedBytes += 3;
-#endif
+					pflags |= PS_WEAPONFRAME;
+					extraflags |= EPS_GUNOFFSET;
 				}
 			}
 		}
-#ifndef NPROFILE
-		else
+		if (!(extraflags & EPS_GUNOFFSET))
 		{
+			if (!Vec_ByteCompare(ps->gunoffset, ops->gunoffset))
+			{
+				extraflags |= EPS_GUNOFFSET;
+				if (!enhanced)
+				{
+					pflags |= PS_WEAPONFRAME;
+					extraflags |= EPS_GUNANGLES;
+				}
+			}
+		}
+	}
+#ifndef NPROFILE
+	else
+	{
+		if (ps->gunframe != ops->gunframe)
 			svs.r1q2CustomBytes++;
 
-			if (!Vec_RoughCompare (ps->gunangles, ops->gunangles))
-				svs.r1q2CustomBytes += 3;
+		if (!Vec_ByteCompare (ps->gunangles, ops->gunangles))
+			svs.r1q2CustomBytes += 3;
 
-			if (!Vec_RoughCompare (ps->gunoffset, ops->gunoffset))
-				svs.r1q2CustomBytes += 3;
-		}
-#endif
+		if (!Vec_ByteCompare (ps->gunoffset, ops->gunoffset))
+			svs.r1q2CustomBytes += 3;
 	}
+#endif
 
 #if KINGPIN
 	if (ps->gunindex != ops->gunindex)
@@ -1141,7 +1156,11 @@ static int SV_WritePlayerstateToClient (const client_frame_t /*@null@*/*from, cl
 	{
 		MSG_WriteByte (ps->gunframe);
 	}
-	
+#ifndef NPROFILE
+	else if (extraflags & (EPS_GUNOFFSET | EPS_GUNANGLES))
+		svs.proto35BytesSaved++;
+#endif
+
 	//r1
 	if (extraflags & EPS_GUNOFFSET)
 	{
@@ -1299,7 +1318,7 @@ void SV_SendPlayerUpdates (int msec_to_next_frame)
 
 			for (i = 0; i < frame->num_entities; i++)
 			{
-				ent = &svs.client_entities[(frame->first_entity+i)%svs.num_client_entities];
+				ent = &cl->entities[(frame->first_entity + i) % cl->num_entities];
 				if (ent->number <= maxclients->intvalue)
 				{
 					target = svs.clients + ent->number - 1;
@@ -1348,15 +1367,7 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	int					extraDataIndex, extraflags, serverByteIndex;
 
 	framenum = sv.randomframe;
-
-#if KINGPIN
-	framenum += sv.framenum;
-#else
-	if (client->state < cs_spawned)
-		framenum += sv.framenum;
-	else
-		framenum += sv.time / (1000 / client->settings[CLSET_FPS]);
-#endif
+	framenum += sv.framenum / client->framediv; // MH: use client's framenum divisor
 
 //Com_Printf ("%i -> %i\n", client->lastframe, sv.framenum);
 	// this is the frame we are creating
@@ -1375,7 +1386,8 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 		oldframe = NULL;
 		lastframe = -1;
 	}
-	else if (framenum - client->lastframe >= (UPDATE_BACKUP - 2) )
+	// MH: use all available frames, and detect too high lastframe (possibly from cl_updaterate changes)
+	else if ((unsigned)(framenum - client->lastframe) >= UPDATE_BACKUP)
 	{	// client hasn't gotten a good message through in a long time
 //		Com_Printf ("%s: Delta request from out-of-date packet.\n", client->name);
 		oldframe = NULL;
@@ -1384,12 +1396,20 @@ void SV_WriteFrameToClient (client_t *client, sizebuf_t *msg)
 	else
 	{	// we have a valid message to delta from
 		oldframe = &client->frames[client->lastframe & UPDATE_MASK];
-		lastframe = client->lastframe;
+		// MH: check that we still have the old frame's entities
+		if (frame->first_entity - oldframe->first_entity > client->num_entities - 128 // same check that the client will do
+			|| client->next_entities - oldframe->first_entity > client->num_entities - client->invalid_entities)
+		{
+			oldframe = NULL;
+			lastframe = -1;
+		}
+		else
+			lastframe = client->lastframe;
 	}
 
 #if KINGPIN
 	// MH: workaround for facing ceiling/floor after spawning/teleporting bug in client
-	if (!client->patched && oldframe && abs(frame->ps.pmove.delta_angles[0] - oldframe->ps.pmove.delta_angles[0]) > 0x8000 && !frame->ps.viewangles[0])
+	if (client->protocol_version <= 121 && !client->patched && oldframe && abs(frame->ps.pmove.delta_angles[0] - oldframe->ps.pmove.delta_angles[0]) > 0x8000 && !frame->ps.viewangles[0])
 	{
 		MSG_BeginWriting(svc_stufftext);
 		MSG_WriteString("centerview\n");
@@ -1520,22 +1540,47 @@ static void SV_FatPVS (vec3_t org)
 	}
 }
 
-static qboolean SV_CheckPlayerVisible(vec3_t Angles, vec3_t start, const edict_t *ent, qboolean fullCheck, qboolean predictEnt)
+// MH: get the predicted position for a client after some time
+static float SV_PredictClientPosition(const edict_t *ent, float time, vec3_t out)
 {
-	int		i;
+	int i;
+	vec3_t start, vel;
+	trace_t	trace;
+
+	for (i = 0; i < 3; i++)
+		vel[i] = ent->client->ps.pmove.velocity[i] * 0.125f;
+	if (vel[2] < 0 && (ent->client->ps.pmove.pm_flags & PMF_ON_GROUND))
+		vel[2] = 0; // ignore gravity when on ground
+	FastVectorCopy(ent->s.origin, start);
+	VectorMA(start, time, vel, out);
+
+	// MH: check for an obstacle
+	trace = SV_Trace(start, (vec_t*)ent->mins, (vec_t*)ent->maxs, out, NULL, CONTENTS_SOLID);
+	if (trace.fraction < 1)
+	{
+		// MH: slide along the obstacle
+		PM_ClipVelocity(vel, trace.plane.normal, vel, 1.01f);
+		for (i = 0; i < 3; i++)
+			out[i] = trace.endpos[i] + vel[i] * time * (1 - trace.fraction);
+		trace = SV_Trace(trace.endpos, (vec_t*)ent->mins, (vec_t*)ent->maxs, out, NULL, CONTENTS_SOLID);
+		FastVectorCopy(trace.endpos, out);
+	}
+
+	// return the distance moved
+	VectorSubtract(out, start, start);
+	return VectorLength(start);
+}
+
+// MH: don't bother predict the entity's position now that its hidden position is retained and restored when visible
+static qboolean SV_CheckPlayerVisible(vec3_t start, const edict_t *ent, qboolean fullCheck)
+{
+	int		i, j;
 	vec3_t	ends[9];
 	vec3_t	entOrigin;
 	trace_t	trace;
 	int		num;
 
 	FastVectorCopy (ent->s.origin, entOrigin);
-	
-	if ( predictEnt && ent->client )
-	{
-		for (i = 0; i < 3; i++)
-			entOrigin[i] += ent->client->ps.pmove.velocity[i] * 0.125f * 0.15f;
-	}
-
 	FastVectorCopy (entOrigin, ends[0]);
 
 	// MH: get mid-point
@@ -1595,25 +1640,20 @@ static qboolean SV_CheckPlayerVisible(vec3_t Angles, vec3_t start, const edict_t
 
 #if KINGPIN
 		// MH: handle see-thru obstacles
-		#define	RF2_SURF_ALPHA		512
-		#define CONTENTS_ALPHA		128
-		if ((trace.ent->s.renderfx2 & RF2_SURF_ALPHA) || (trace.contents & CONTENTS_ALPHA))
+		j = 0;
+		while ((trace.contents & CONTENTS_ALPHA) || (trace.ent->s.renderfx2 & RF2_SURF_ALPHA))
 		{
-			vec3_t	dir;
-			vec3_t	alpha_start;
-			VectorSubtract (ends[i], start, dir);
-			VectorNormalize (dir);
-			VectorMA (trace.endpos, 4*3, dir, alpha_start);
-			trace = SV_Trace(alpha_start, NULL, NULL, ends[i], NULL, CONTENTS_SOLID);
+			trace = SV_Trace(trace.endpos, NULL, NULL, ends[i], trace.ent, CONTENTS_SOLID);
 			if (trace.fraction == 1)
 				return true;
+			if (!trace.fraction || ++j == 8)
+				break;
 		}
 #endif
 	}
 
 	return false;
 }
-
 
 /*
 =============
@@ -1625,7 +1665,7 @@ copies off the playerstat and areabits.
 */
 void SV_BuildClientFrame (client_t *client)
 {
-	int						e, i;
+	int						e, i, j;
 	vec3_t					org;
 	edict_t					*ent;
 	const edict_t			*clent;
@@ -1635,13 +1675,8 @@ void SV_BuildClientFrame (client_t *client)
 	int						l;
 	int						clientarea, clientcluster;
 	int						leafnum, framenum;
-	int						c_fullsend;
 	const byte				*clientphs;
 	const byte				*bitvector;
-
-#if KINGPIN
-	int						parts = 0;
-#endif
 
 	// *********** NiceAss Start ************
 	qboolean	visible;
@@ -1649,11 +1684,11 @@ void SV_BuildClientFrame (client_t *client)
 	// ***********  NiceAss End  ************
 
 	// MH: predicted position stuff
-	vec3_t					start2;
-	qboolean				got_start2 = false;
+	vec3_t					pred_start;
+	int						got_pred = 0;
 
-	//union player_state_t	*hax;
-	//player_state_t		*ps;
+	// MH: was hidden in the last frame?
+	byte					was_hidden;
 
 	clent = client->edict;
 	if (!clent->client)
@@ -1662,26 +1697,11 @@ void SV_BuildClientFrame (client_t *client)
 	// this is the frame we are creating
 
 	framenum = sv.randomframe;
-
-#if KINGPIN
-	framenum += sv.framenum;
-#else
-	if (client->state < cs_spawned)
-		framenum += sv.framenum;
-	else
-		framenum += sv.time / (1000 / client->settings[CLSET_FPS]);
-#endif
+	framenum += sv.framenum / client->framediv; // MH: use client's framenum divisor
 
 	frame = &client->frames[framenum & UPDATE_MASK];
 
 	frame->senttime = curtime; // save it for ping calc later (MH: using wall clock (not server time))
-
-	//hax = &clent->client->ps;
-
-	
-	//	ps = (player_state_t *)&hax->new_ps;
-	//else
-	//	ps = (player_state_t *)&hax->old_ps;
 
 	// find the client's PVS
 	for (i=0 ; i<3 ; i++)
@@ -1704,17 +1724,25 @@ void SV_BuildClientFrame (client_t *client)
 
 	// build up the list of visible entities
 	frame->num_entities = 0;
-	frame->first_entity = svs.next_client_entities;
-
-	c_fullsend = 0;
+	frame->first_entity = client->next_entities;
 
 #if KINGPIN
 	// MH: don't send any entities if disabled by game DLL
-	if (!(svs.game_features & GMF_CLIENTNOENTS) || !clent->client->noents)
+	if ((svs.game_features & GMF_CLIENTNOENTS) && clent->client->noents)
+		return;
 #endif
+
+	// MH: apply antilag for eyecam spectators so they see what their target is aiming at
+	if ((svs.game_features & GMF_CLIENTNUM) && clent->client->clientNum >= 0 && sv_antilag->intvalue && sv_antilagspec->intvalue)
+		AntiLag_Start(EDICT_NUM(clent->client->clientNum + 1), true);
+
 	for (e=1 ; e<ge->num_edicts ; e++)
 	{
 		ent = EDICT_NUM(e);
+
+		// MH: was hidden in the last frame?
+		was_hidden = client->entity_state[e].hidden;
+		client->entity_state[e].hidden = 0;
 
 		// ignore ents without visible models
 		if (ent->svflags & SVF_NOCLIENT)
@@ -1722,11 +1750,11 @@ void SV_BuildClientFrame (client_t *client)
 
 		// ignore ents without visible models unless they have an effect
 #if KINGPIN
-		if (!ent->s.modelindex && !ent->s.effects && !ent->s.sound
-			&& !ent->s.event && !ent->s.num_parts)
+		if (!ent->s.modelindex && !ent->s.num_parts && !ent->s.effects && !ent->s.sound
+			&& !ent->s.event && !client->entity_state[e].event && !client->entity_state[e].muzzleflash)
 #else
 		if (!ent->s.modelindex && !ent->s.effects && !ent->s.sound
-			&& !ent->s.event && !client->entity_events[e])
+			&& !ent->s.event && !client->entity_state[e].event && !client->entity_state[e].muzzleflash)
 #endif
 			continue;
 
@@ -1777,7 +1805,6 @@ void SV_BuildClientFrame (client_t *client)
 				{	// too many leafs for individual check, go by headnode
 					if (!CM_HeadnodeVisible (ent->headnode, bitvector))
 						continue;
-					c_fullsend++;
 				}
 				else
 				{	// check individual leafs
@@ -1792,7 +1819,7 @@ void SV_BuildClientFrame (client_t *client)
 				}
 
 #if KINGPIN
-				if (!ent->s.modelindex && !ent->s.num_parts && !ent->s.effects)
+				if (!ent->s.modelindex && !ent->s.num_parts) // KP doesn't check sound/effects/event - should it?
 #else
 				if (ent->s.sound && !ent->s.modelindex && !ent->s.effects && !ent->s.event)
 #endif
@@ -1818,15 +1845,14 @@ void SV_BuildClientFrame (client_t *client)
 				visible = false;
 		}
 
-#if KINGPIN
-		// MH: don't bother hiding things from spectators or checking the client itself
-		if (!(clent->svflags & SVF_NOCLIENT) && ent != clent)
-#endif
-		if (visible && sv_nc_visibilitycheck->intvalue && !(sv_nc_clientsonly->intvalue && !ent->client) && ent->solid != SOLID_BSP /*&& ent->solid != SOLID_TRIGGER*/ && ent->solid != SOLID_NOT) // MH: hide pickups too if non-clients enabled, and don't remove non-solids
+		// MH: exclude entities that shouldn't be visible, except for spectators
+		if (visible && sv_antiwallhack->intvalue > 0 && !(sv_antiwallhack->intvalue == 1 && !ent->client)
+			&& clent != ent && !(clent->svflags & SVF_NOCLIENT) && ent->solid != SOLID_BSP && ent->solid != SOLID_NOT
+			&& !((ent->svflags & SVF_DEADMONSTER) && !was_hidden)) // MH: keep dead bodies because their bbox may be too small
 		{
 			// *********** NiceAss Start ************
 			FastVectorCopy (org, start);
-			visible = SV_CheckPlayerVisible (clent->client->ps.viewangles, start, ent, true, false);
+			visible = SV_CheckPlayerVisible (start, ent, true);
 		
 			if (!visible)
 			{
@@ -1835,72 +1861,53 @@ void SV_BuildClientFrame (client_t *client)
 				// This will compensate for clients predicting where they will be due to lag
 				// (cl_predict)
 
-				// MH: calculate predicted position only once
-				if (!got_start2)
+				// MH: calculate client's predicted position only once and don't recheck if they haven't moved
+				if (!got_pred)
 				{
-					vec3_t vel;
-					trace_t	trace;
-
-					// MH: velocity
-					for (i = 0; i < 3; i++)
-						vel[i] = clent->client->ps.pmove.velocity[i] * 0.125f;
-
-					for (i = 0; i < 3; i++)
-						start2[i] = org[i] + vel[i] * ( 0.15f + (float)clent->client->ping * 0.001f );
-
-					// MH: check if hitting an obstacle
-					trace = SV_Trace(org, (vec_t*)clent->mins, (vec_t*)clent->maxs, start2, NULL, CONTENTS_SOLID);
-					if (trace.fraction < 1)
+					// MH: look ahead the number of frames nearest their ping (rounded up)
+					float lookahead = ceil(clent->client->ping / 1000.f * client->settings[CLSET_FPS]) / client->settings[CLSET_FPS];
+					if (SV_PredictClientPosition(clent, lookahead, pred_start) >= 1)
 					{
-						// MH: slide along the obstacle
-						PM_ClipVelocity (vel, trace.plane.normal, vel, 1.01f);
-						for (i = 0; i < 3; i++)
-							start2[i] = trace.endpos[i] + vel[i] * ( 0.15f + (float)clent->client->ping * 0.001f ) * (1 - trace.fraction);
-						trace = SV_Trace(trace.endpos, (vec_t*)clent->mins, (vec_t*)clent->maxs, start2, NULL, CONTENTS_SOLID);
-						FastVectorCopy (trace.endpos, start2);
-					}
-					got_start2 = true;
+						VectorAdd(pred_start, clent->client->ps.viewoffset, pred_start);
+						got_pred = 1;
+					} else
+						got_pred = -1;
 				}
-				visible = SV_CheckPlayerVisible (clent->client->ps.viewangles, start2, ent, false, true);
+				if (got_pred > 0)
+					visible = SV_CheckPlayerVisible(pred_start, ent, false);
 
-#if KINGPIN
-				// MH: check if player was visible last frame and keep them visible for extra frames (in case of back-and-forth movement)
-				if (!visible)
+				// MH: keep the entity for an extra frame while they move out of view
+				if (!visible && !was_hidden)
 				{
 					client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
 					for (i=0; i<oldframe->num_entities; i++)
 					{
-						state = &svs.client_entities[(oldframe->first_entity+i)%svs.num_client_entities];
-						if (state->number == e && state->modelindex && state->broken_flag <= (clent->client->ping + 50) / 100)
+						state = &client->entities[(oldframe->first_entity + i) % client->num_entities];
+						if (state->number == e)
 						{
-							visible = 2 + state->broken_flag;
+							visible = true;
+							client->entity_state[e].hidden = 1; // not really hidden but prevents another frame after this one
 							break;
 						}
-						if (state->number >= e)
+						if (state->number > e)
 							break;
 					}
 				}
-#endif
 			}
 
-			// Don't send player at all. 100% secure but no footsteps unless you see the person.
-			if (!visible && sv_nc_visibilitycheck->intvalue == 2)
+			// Don't send them at all IF there are no events/sounds/etc (like footsteps!)
+			if (!visible && !ent->s.effects && !ent->s.sound && !ent->s.event && !client->entity_state[e].event && !client->entity_state[e].muzzleflash)
+			{
+				// MH: retain origin for restoring when visible
+				FastVectorCopy(ent->s.origin, client->entity_state[e].hidden_origin);
+				client->entity_state[e].hidden = 2;
 				continue;
-
-			// Don't send player at all IF there are no events/sounds/etc (like footsteps!) even
-			// if the visibilitycheck is "1" and not "2". Hopefully harder on wallhackers.
-			if (!visible &&
-#if KINGPIN
-				!ent->s.effects && !ent->s.sound && !ent->s.event)
-#else
-				!ent->s.effects && !ent->s.sound && !ent->s.event && !client->entity_events[e])
-#endif
-				continue;
+			}
 		}
 		// ***********  NiceAss End  ************
 
 		// add it to the circular client_entities array
-		state = &svs.client_entities[svs.next_client_entities%svs.num_client_entities];
+		state = &client->entities[client->next_entities % client->num_entities];
 
 		if (ent->s.number != e)
 		{
@@ -1914,125 +1921,201 @@ void SV_BuildClientFrame (client_t *client)
 
 		*state = ent->s;
 
-#if KINGPIN
-		// MH: store number of extra frames since becoming invisible
-		if (visible > 1)
-			state->broken_flag = visible - 1; // broken_flag isn't sent to clients
-#endif
-
-#if !KINGPIN
-		//hack for variable FPS and events
-		if (!ent->s.event && client->entity_events[e])
-		{
-			state->event = client->entity_events[e];
-			client->entity_events[e] = 0;
-		}
-#endif
-
 		// *********** NiceAss Start ************
-		// Send the entity, but don't associate a model with it. Less secure than sv_nc_visibilitycheck 2
-		// but you can hear footsteps. Default functionality.
 		if (!visible)
 		{
+			// MH: use another entity to hide who it is, except when current POV
+			if (ent->client && !((svs.game_features & GMF_CLIENTNUM) && e == clent->client->clientNum + 1))
+			{
+				// don't use another entity if they were visible and using the flamethrower, to avoid a break in the flames
+				if ((ent->s.renderfx2 & RF2_FLAMETHROWER) && was_hidden != 2)
+				{
+					client_frame_t *oldframe = &client->frames[(framenum - 1) & UPDATE_MASK];
+					for (i = 0; i < oldframe->num_entities; i++)
+					{
+						state = &client->entities[(oldframe->first_entity + i) % client->num_entities];
+						if (state->number == e)
+							goto hidemodel;
+						if (state->number > e)
+							break;
+					}
+				}
+
+				// find an unused entity for it
+				for (i = 0, j = -1; i < MAX_HIDDEN_ENTITIES; i++)
+				{
+					if (EDICT_NUM(ge->max_edicts - MAX_HIDDEN_ENTITIES + i)->inuse)
+						continue;
+					if ((unsigned)(sv.framenum - client->hidden_entities[i].framenum) >= sv_fps->intvalue)
+						j = i;
+					else if (client->hidden_entities[i].entnum == e)
+					{
+						j = i;
+						break;
+					}
+				}
+				if (j >= 0)
+				{
+					client->hidden_entities[j].entnum = e;
+					client->hidden_entities[j].framenum = sv.framenum;
+					client->entity_state[e].hidden = 2;
+					// retain origin for restoring when visible
+					FastVectorCopy(ent->s.origin, client->entity_state[e].hidden_origin);
+					continue;
+				}
+			}
+hidemodel:
 			// Remove any model associations. Invisible.
 #if KINGPIN
 			state->modelindex = state->num_parts = 0;
 
-			// MH: prevent chasecam target's name appearing in crosshair
-			if ((svs.game_features & GMF_CLIENTNUM) && e == clent->client->clientNum + 1)
-				state->solid = 0;
+			// MH: prevent their name possibly appearing in crosshair (needed for chasecam target at least)
+			state->solid = 0;
 #else
 			state->modelindex = state->modelindex2 = state->modelindex3 = state->modelindex4 = 0;
 	
 			// I think this holds the weapon for VWEP
 			state->skinnum = 0;
 #endif
+			// MH: mark as hidden
+			client->entity_state[e].hidden = 1;
 		}
 		// ***********  NiceAss End  ************
+
+		// MH: check pending events and prioritise teleports
+		if (state->event < client->entity_state[e].event)
+			state->event = client->entity_state[e].event;
+
+		// MH: if the entity was being hidden then restore the old origin so they move into view
+		if (was_hidden == 2 && state->event != EV_PLAYER_TELEPORT)
+			FastVectorCopy(client->entity_state[e].hidden_origin, state->old_origin);
 
 		// don't mark players missiles as solid
 		if (ent->owner == clent)
 			state->solid = 0;
 
 #if KINGPIN
-		if (client->patched < 4)
-		{
-			// MH: EF_COLOR_SHELL + RF2_MONEYBAG = r_cullaliasmodel errors
-			#define RF2_MONEYBAG		256
-			if ((state->effects & EF_COLOR_SHELL) && (state->renderfx2 & RF2_MONEYBAG))
-				state->renderfx2 &= ~RF2_MONEYBAG;
-		}
+		// MH: EF_COLOR_SHELL + RF2_MONEYBAG = r_cullaliasmodel errors
+		if (client->protocol_version <= 121 && client->patched < 4 && (state->effects & EF_COLOR_SHELL) && (state->renderfx2 & RF2_MONEYBAG))
+			state->renderfx2 &= ~RF2_MONEYBAG;
 
 		// MH: underwater sound
 		if (sv_underwater_sound->intvalue && (ent == clent || ((svs.game_features & GMF_CLIENTNUM) && e == clent->client->clientNum + 1))
 			 && (clent->client->ps.rdflags & RDF_UNDERWATER) && state->sound != sv.snd_fry)
 			state->sound = SV_SoundIndex("world/watr_un.wav");
-
-		// MH: count entities
-		if (state->modelindex || state->num_parts)
-			parts += (state->num_parts ? state->num_parts : 1);
 #endif
 
-		//r1: extended uptime fix (hmm, changing to unsigned should work just as well)
-		svs.next_client_entities++;
-		//if (++svs.next_client_entities == svs.num_client_entities)
-		//	svs.next_client_entities = 0;
+		client->next_entities++;
 
-		//Com_Printf ("next will be %d, should be %d\n", 1 % svs.num_client_entities, svs.next_client_entities%svs.num_client_entities);
-
-		//r1: break out at 128 ents since the client renderer dll can only process 128 anyway...
-		if (++frame->num_entities == 128)
+		// MH: get up to 192 entities and then reduce to 128 afterwards
+		if (++frame->num_entities == 192)
 			break;
 	}
 
-#if KINGPIN
-/*
-	MH: The player's gun can sometimes disappear because the (unpatched) Kingpin client tries to
-	add the gun to its entity list last, which it can't do if the list is full (128 other entities).
-	Each entity can need multiple entities to display on the client side. "parts" counts them, but
-	it may be 1-2 short for each player with a hat/cigar and it doesn't include temp entities (up to
-	48 explosions/gibs), so the actual number can be much higher. To leave room for those extra
-	entities, we'll try to limit the entities to 70 by removing any that are behind.
-*/
-	if (!client->patched && parts > 70 && clent->client->ps.gunindex && !(clent->client->ps.pmove.pm_flags & PMF_CHASECAM))
+	// MH: add any hidden entities
+	for (i = 0; i < MAX_HIDDEN_ENTITIES && frame->num_entities < 192; i++)
 	{
-		int j;
-		vec3_t front;
-		AngleVectors(clent->client->ps.viewangles, front, NULL, NULL);
-		for (j=i=0; i<frame->num_entities; i++)
+		if (client->hidden_entities[i].framenum == sv.framenum)
 		{
-			int slot = (frame->first_entity+i)%svs.num_client_entities;
-			state = svs.client_entities + slot;
-			e = state->number;
+			e = client->hidden_entities[i].entnum;
 			ent = EDICT_NUM(e);
-			// not removing live players or invisible entities
-			if (parts > 70 && (!ent->client || (ent->svflags & SVF_DEADMONSTER)) && (state->modelindex || state->num_parts))
-			{
-				vec3_t d;
-				vec_t s = (ent->size[0] > ent->size[1] ? ent->size[0] : ent->size[1]);
-				if (s < ent->size[2]) s = ent->size[2];
-				d[0] = (ent->absmax[0]+ent->absmin[0])/2 - org[0] + front[0]*s;
-				d[1] = (ent->absmax[1]+ent->absmin[1])/2 - org[1] + front[1]*s;
-				d[2] = (ent->absmax[2]+ent->absmin[2])/2 - org[2] + front[2]*s;
-				VectorNormalize(d);
-				if (acos(DotProduct(d, front)) > 170.f / 360 * M_PI)
-				{
-					parts -= (state->num_parts ? state->num_parts : 1);
-					// remove the entity if it has no sound and hasn't changed since the baseline (takes minimal bandwidth to put back)
-					if (!state->sound && !state->event && !memcmp(state, client->lastlines + e, sizeof(*state)))
-						continue;
-					// otherwise just hide it
-					state->modelindex = state->num_parts = 0;
-				}
-			}
-			if (i != j)
-				svs.client_entities[(frame->first_entity+j)%svs.num_client_entities] = *state;
-			j++;
-		}
-		frame->num_entities = j;
-		svs.next_client_entities -= i - j;
-	}
+			state = &client->entities[client->next_entities % client->num_entities];
+			memset(state, 0, sizeof(*state));
+			state->number = ge->max_edicts - MAX_HIDDEN_ENTITIES + i;
+			FastVectorCopy(ent->s.origin, state->origin);
+			FastVectorCopy(ent->s.origin, state->old_origin);
+			state->effects = ent->s.effects;
+			state->sound = ent->s.sound;
+			state->event = ent->s.event;
+			if (state->event < client->entity_state[e].event)
+				state->event = client->entity_state[e].event;
+#if KINGPIN
+			state->renderfx2 = ent->s.renderfx2 & RF2_FLAMETHROWER;
+			if (state->renderfx2)
+				FastVectorCopy(ent->s.angles, state->angles); // need angles for flames
 #endif
+			client->next_entities++;
+			frame->num_entities++;
+			// transfer any muzzleflash to the new entity
+			client->entity_state[state->number].muzzleflash = client->entity_state[e].muzzleflash;
+			client->entity_state[e].muzzleflash = 0;
+		}
+	}
+
+	// MH: update invalidated entity slot count
+	client->invalid_entities -= frame->num_entities;
+	if (client->invalid_entities < 0)
+		client->invalid_entities = 0;
+
+	// MH: reduce entities to 128 by removing the most distant (preferably behind)
+	if (frame->num_entities > 128)
+	{
+		struct
+		{
+			int index;
+			float dist;
+		} sorted[192 - 128];
+		int j, k;
+		vec3_t front, v;
+		AngleVectors(clent->client->ps.viewangles, front, NULL, NULL);
+		for (k = i = 0; i < frame->num_entities; i++)
+		{
+			float d, dp;
+			state = &client->entities[(frame->first_entity + i) % client->num_entities];
+			ent = EDICT_NUM(state->number);
+			// keep players
+			if (ent->client)
+				continue;
+			if (!ent->inuse) // a hidden entity
+				VectorSubtract(state->origin, org, v);
+			else
+			{
+				v[0] = (ent->absmax[0] + ent->absmin[0]) / 2 - org[0];
+				v[1] = (ent->absmax[1] + ent->absmin[1]) / 2 - org[1];
+				v[2] = (ent->absmax[2] + ent->absmin[2]) / 2 - org[2];
+			}
+			d = VectorNormalize(v);
+			dp = DotProduct(v, front);
+			// keep bmodels that are in front
+			if (dp > 0 && ent->solid == SOLID_BSP)
+				continue;
+			d *= 2 - dp;
+			for (j = k; j > 0; j--)
+				if (sorted[j - 1].dist >= d)
+					break;
+			if (j < frame->num_entities - 128)
+			{
+				if (k < frame->num_entities - 128)
+					k++;
+				if (j < k - 1)
+					memmove(&sorted[j + 1], &sorted[j], (k - 1 - j) * sizeof(sorted[0]));
+				sorted[j].index = i;
+				sorted[j].dist = d;
+			}
+		}
+		// mark the chosen entities for removal
+		for (i = 0; i < k; i++)
+			client->entities[(frame->first_entity + sorted[i].index) % client->num_entities].number = 0;
+		// remove them
+		SV_CleanFrameEntities(client, frame);
+	}
+
+	// MH: undo eyecam antilag changes
+	if ((svs.game_features & GMF_CLIENTNUM) && clent->client->clientNum >= 0 && sv_antilag->intvalue && sv_antilagspec->intvalue)
+		AntiLag_Finish(NULL);
+
+	// MH: send muzzleflashes and clear buffered events
+	for (e = 0; e < ge->max_edicts; e++)
+	{
+		if (client->entity_state[e].muzzleflash)
+		{
+			MSG_BeginWriting(svc_muzzleflash);
+			MSG_WriteShort(e);
+			MSG_WriteByte(client->entity_state[e].muzzleflash - 1);
+			SV_AddMessage(client, false);
+		}
+		client->entity_state[e].muzzleflash = client->entity_state[e].event = 0;
+	}
 }
 
 

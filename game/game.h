@@ -93,6 +93,7 @@ struct gclient_s
 #if KINGPIN
 	int					team;
 	qboolean			noents;
+	int					framerate;
 #endif
 };
 

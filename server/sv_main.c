@@ -32,10 +32,9 @@ client_t	*sv_client;			// current client
 
 cvar_t	*sv_paused;
 cvar_t	*sv_timedemo;
-cvar_t	*sv_fpsflood;
+cvar_t	*sv_maxpps;				// MH: renamed from sv_fpsflood
 
 cvar_t	*sv_enforcetime;
-cvar_t	*sv_enforcetime_kick;	// MH: irregular timing kick threshold
 
 cvar_t	*timeout;				// seconds without any message
 cvar_t	*zombietime;			// seconds to sink messages after disconnect
@@ -99,12 +98,8 @@ cvar_t	*sv_iplimit;
 //r1: allow server to send mini-motd
 cvar_t	*sv_connectmessage;
 
-//r1: for nocheat mods
-cvar_t  *sv_nc_visibilitycheck;
-cvar_t	*sv_nc_clientsonly;
-
-//r1: max backup packets to allow from client
-cvar_t	*sv_max_netdrop;
+// MH: new option combining sv_nc_visibilitycheck & sv_nc_clientsonly
+cvar_t  *sv_antiwallhack;
 
 //r1: limit amount of info from status cmd
 cvar_t	*sv_hidestatus;
@@ -112,9 +107,6 @@ cvar_t	*sv_hideplayers;
 
 //r1: randomize server framenum
 cvar_t	*sv_randomframe;
-
-//r1: number of msecs to give
-cvar_t	*sv_msecs;
 
 #if !KINGPIN
 cvar_t	*sv_nc_kick;
@@ -138,9 +130,7 @@ cvar_t	*sv_allow_unconnected_cmds;
 
 cvar_t	*sv_strict_userinfo_check;
 
-#if !KINGPIN
 cvar_t	*sv_calcpings_method;
-#endif
 
 cvar_t	*sv_no_game_serverinfo;
 
@@ -182,9 +172,10 @@ cvar_t	*sv_rcon_ratelimit;
 
 cvar_t	*sv_show_name_changes;
 
+#if !KINGPIN
 cvar_t	*sv_optimize_deltas;
+#endif
 
-cvar_t	*sv_predict_on_lag;
 cvar_t	*sv_format_string_hack;
 
 #if !KINGPIN
@@ -196,9 +187,10 @@ cvar_t	*sv_max_packetdup;
 cvar_t	*sv_packetdup;
 
 cvar_t	*sv_redirect_address;
-#if !KINGPIN
+
 cvar_t	*sv_fps;
 
+#if !KINGPIN
 cvar_t	*sv_max_player_updates;
 #endif
 cvar_t	*sv_minpps;
@@ -217,9 +209,6 @@ cvar_t	*sv_disallow_download_sprites_hack;
 cvar_t	*sv_features;
 cvar_t	*g_features;
 
-// MH: log connecting client userinfo
-cvar_t	*sv_log_connectinfo;
-
 // MH: handle name clashes?
 cvar_t	*sv_unique_names;
 
@@ -229,15 +218,16 @@ cvar_t	*sv_show_connections;
 // MH: disable fov zooming
 cvar_t	*sv_no_zoom;
 
+// MH: antilag
+cvar_t	*sv_antilag;
+cvar_t	*sv_antilagspec;
+
 // MH: idle mode
 cvar_t	*g_idle;
 cvar_t	*sv_autoidle;
 
-// MH: minimize memory usage
-cvar_t	*sv_minimize_memory;
-
 // MH: GeoIP database
-cvar_t *sv_geoipdb;
+cvar_t	*sv_geoipdb;
 static MMDB_s mmdb;
 
 #if KINGPIN
@@ -404,23 +394,21 @@ void SV_CleanClient (client_t *drop)
 	//shouldn't be necessary, but...
 	drop->messageListData = drop->msgListEnd = drop->msgListStart = NULL;
 
-#if !KINGPIN
 	//r1: free version string
 	if (drop->versionString)
 	{
 		Z_Free (drop->versionString);
 		drop->versionString = NULL;
 	}
-#endif
 
 	// MH: free download stuff
 	SV_CloseDownload(drop);
 
-	//r1: free baselines
-	if (drop->lastlines)
+	// MH: free entity states
+	if (drop->entities)
 	{
-		Z_Free (drop->lastlines);
-		drop->lastlines = NULL;
+		Z_Free(drop->entities);
+		drop->lastlines = drop->entities = NULL;
 	}
 
 	// MH: client demo
@@ -802,12 +790,17 @@ static void SVC_GetChallenge (void)
 	uint32	oldestTime = 0, diff;
 
 	// see if we already have a challenge for this ip
+	// MH: require port match and allow multiple challenges from same IP (but favour overwriting them to prevent DoS)
 	for (i = 0 ; i < MAX_CHALLENGES ; i++)
 	{
-		if (NET_CompareBaseAdr (&net_from, &svs.challenges[i].adr))
+		if (NET_CompareAdr(&net_from, &svs.challenges[i].adr))
+		{
+			oldest = i;
 			break;
-
+		}
 		diff = curtime - svs.challenges[i].time;
+		if (NET_CompareBaseAdr(&net_from, &svs.challenges[i].adr))
+			diff += 3000;
 		if (diff > oldestTime)
 		{
 			oldestTime = diff;
@@ -815,7 +808,6 @@ static void SVC_GetChallenge (void)
 		}
 	}
 
-	if (i == MAX_CHALLENGES)
 	{
 		// overwrite the oldest
 		do
@@ -825,12 +817,6 @@ static void SVC_GetChallenge (void)
 		svs.challenges[oldest].adr = net_from;
 		svs.challenges[oldest].time = curtime;
 		i = oldest;
-	} else {
-		do
-		{
-			svs.challenges[i].challenge = randomMT()&0x7FFFFFFF;
-		} while (SV_ChallengeIsInUse (svs.challenges[i].challenge));
-		svs.challenges[i].time = curtime;
 	}
 
 	// send it back
@@ -1090,7 +1076,11 @@ static void SV_UpdateUserinfo (client_t *cl, qboolean notifyGame)
 			cl->rate = 99000;
 	}
 	else
-		cl->rate = 5000;
+		cl->rate = 15000; // MH: default to 15000
+
+	// MH: limit them to 10 fps with low a rate
+	if (cl->rate < 15000 && cl->settings[CLSET_FPS] > 10)
+		SetClientUpdateRate(cl, 10);
 
 	// msg command
 	val = Info_ValueForKey (cl->userinfo, "msg");
@@ -1233,7 +1223,7 @@ static void SVC_DirectConnect (void)
 	{
 		for (i=0 ; i<MAX_CHALLENGES ; i++)
 		{
-			if (svs.challenges[i].challenge && NET_CompareBaseAdr (adr, &svs.challenges[i].adr))
+			if (svs.challenges[i].challenge && NET_CompareAdr(adr, &svs.challenges[i].adr)) // MH: require port match
 			{
 				//r1: reset challenge
 				if (challenge == svs.challenges[i].challenge)
@@ -1613,11 +1603,7 @@ gotnewcl:
 	
 	sv_client = newcl;
 
-#if KINGPIN
-	if (newcl->messageListData || newcl->downloadFileName || newcl->download || newcl->lastlines)
-#else
 	if (newcl->messageListData || newcl->versionString || newcl->downloadFileName || newcl->download || newcl->lastlines)
-#endif
 	{
 		Com_Printf ("WARNING: Client %d never got cleaned up, possible memory leak.\n", LOG_SERVER|LOG_WARNING, (int)(newcl - svs.clients));
 		SV_CleanClient (newcl);
@@ -1641,7 +1627,31 @@ gotnewcl:
 	// MH: check if it is a patched client
 	pass = Info_ValueForKey(userinfo, "ver");
 	if (!strncmp(pass, "121p", 4))
+	{
 		newcl->patched = atoi(pass + 4);
+		if (newcl->patched >= 4)
+			newcl->has_xdownload = true;
+		if (newcl->patched >= 10)
+			newcl->has_snapfix = true;
+		if (newcl->patched >= 11)
+			newcl->has_varfps = true;
+	}
+
+	// check for any extra settings from a patched/custom client
+	for (i = 5; i < Cmd_Argc(); i++)
+	{
+		char *p = Cmd_Argv(i);
+		if (!strcmp(p, "fps"))
+			newcl->has_varfps = true;
+		if (!strcmp(p, "snp"))
+			newcl->has_snapfix = true;
+		if (!strncmp(p, "cmp=", 4))
+		{
+			// 0 = downloads only (svc_xdownload), 1 = and other packets (svc_cpacket)
+			newcl->compress = atoi(p + 4);
+			newcl->has_xdownload = true;
+		}
+	}
 #endif
 
 	reconnected = (!sv_force_reconnect->string[0] || saved_var[0] || NET_IsLANAddress(adr));
@@ -1649,8 +1659,7 @@ gotnewcl:
 	if (reconnected)
 	{
 		// MH: log userinfo (maybe useful for debugging or stats)
-		if (sv_log_connectinfo->intvalue)
-			Com_Printf ("ConnectInfo: %s\n", LOG_SERVER, userinfo);
+		Com_Printf ("ConnectInfo: %s\n", LOG_SERVER|LOG_CONNECT, userinfo);
 
 		// MH: handle name clashes
 		SV_NameClash(newcl, userinfo);
@@ -1783,12 +1792,15 @@ gotnewcl:
 	newcl->msgListEnd = newcl->msgListStart = newcl->messageListData;
 	newcl->msgListStart->data = NULL;
 
-	newcl->lastlines = Z_TagMalloc (sizeof(entity_state_t) * MAX_EDICTS, TAGMALLOC_CL_BASELINES);
-	//memset (newcl->lastlines, 0, sizeof(entity_state_t) * MAX_EDICTS);
-
-	// MH: allocate client_entities now if it was delayed to reduce memory usage
-	if (!svs.client_entities)
-		svs.client_entities = Z_TagMalloc (sizeof(entity_state_t)*svs.num_client_entities, TAGMALLOC_CL_ENTS);
+	// MH: allocate per-client entity states including baselines
+#if KINGPIN
+	if (newcl->has_varfps)
+		newcl->num_entities = UPDATE_BACKUP * 128; // should match client's MAX_PARSE_ENTITIES value
+	else
+#endif
+		newcl->num_entities = UPDATE_BACKUP * 64; // should match client's MAX_PARSE_ENTITIES value
+	newcl->entities = Z_TagMalloc(sizeof(entity_state_t) * (newcl->num_entities + MAX_EDICTS), TAGMALLOC_CL_ENTS);
+	newcl->lastlines = newcl->entities + newcl->num_entities;
 
 	//r1: per client baselines are now used
 	//SV_CreateBaseline (newcl);
@@ -1833,7 +1845,7 @@ static int Rcon_Validate (void)
 
 uint32 CalcMask (int32 bits)
 {
-	return 0xFFFFFFFF << (32 - bits);
+	return bits ? 0xFFFFFFFF << (32 - bits) : 0; // MH: can't shift 32 bits
 }
 
 void Blackhole (netadr_t *from, qboolean isAutomatic, int mask, int method, const char *fmt, ...)
@@ -1856,6 +1868,7 @@ void Blackhole (netadr_t *from, qboolean isAutomatic, int mask, int method, cons
 
 	temp->ip = *(uint32 *)from->ip;
 	temp->mask = NET_htonl (CalcMask(mask));
+	temp->ip &= temp->mask; // MH: apply mask
 	temp->method = method;
 
 	temp->ratelimit.period = 1000;
@@ -1867,41 +1880,9 @@ void Blackhole (netadr_t *from, qboolean isAutomatic, int mask, int method, cons
 	//terminate
 	temp->reason[sizeof(temp->reason)-1] = 0;
 
-	// MH: reason can be empty
 	if (sv.state)
-		Com_Printf (temp->reason[0] ? "Added %s/%d to blackholes for %s.\n" : "Added %s/%d to blackholes.\n", // MH: reason is now optional
-			LOG_SERVER|LOG_EXPLOIT, NET_inet_ntoa (temp->ip), mask, temp->reason);
-}
-
-qboolean UnBlackhole (int index)
-{
-	blackhole_t *temp, *last;
-	int i;
-
-	i = index;
-
-	last = temp = &blackholes;
-	while (temp->next)
-	{
-		last = temp;
-		temp = temp->next;
-		i--;
-		if (i == 0)
-			break;
-		else if (i < 0)
-			return false;
-	}
-
-	// if list ended before we could get to index
-	if (i > 0)
-		return false;
-
-	// just copy the next over, don't care if it's null
-	last->next = temp->next;
-
-	Z_Free (temp);
-
-	return true;
+		Com_Printf (method == BLACKHOLE_SILENT && temp->reason[0] ? "%s added to blackholes for %s.\n" : "%s added to blackholes.\n", // MH: reason is now optional
+			LOG_SERVER|LOG_EXPLOIT, IPMaskToString(temp->ip, temp->mask), temp->reason);
 }
 
 static const char *FindPlayer (netadr_t *from)
@@ -1962,7 +1943,7 @@ static void SVC_RemoteCommand (void)
 	for (j = 0; j < maxclients->intvalue; j++)
 		if (svs.clients[j].state == cs_spawned && NET_CompareAdr(&net_from, &svs.clients[j].netchan.remote_address))
 			break;
-	Com_BeginRedirect(j < maxclients->intvalue ? RD_CLIENTNUM | j : RD_PACKET, sv_outputbuf, j < maxclients->intvalue ? 32 : sv_rcon_buffsize->intvalue, SV_FlushRedirect);
+	Com_BeginRedirect(j < maxclients->intvalue ? RD_CLIENTNUM | j : RD_PACKET, sv_outputbuf, sv_rcon_buffsize->intvalue, SV_FlushRedirect);
 
 	if (!i)
 	{
@@ -2130,6 +2111,7 @@ static qboolean CheckBlackholes (qboolean reply)
 	while (blackhole->next)
 	{
 		blackhole = blackhole->next;
+
 		if ((network_ip & blackhole->mask) == (blackhole->ip & blackhole->mask))
 		{
 			//do rate limiting in case there is some long-ish reason (MH: don't send any in reply to GS packets)
@@ -2243,52 +2225,19 @@ static void SV_GiveMsec (void)
 	int			i;
 	client_t	*cl;
 
-	int			diff;
+	// MH: time is now given with every packet in SV_ExecuteClientMessage, just finetuning for clock speed differences here
 
-	if (sv.framenum & 15)
+	if (sv.framenum % (sv_fps->intvalue / 10))
 		return;
 
 	for (i=0 ; i<maxclients->intvalue ; i++)
 	{
 		cl = &svs.clients[i];
 
-		if (cl->state <= cs_zombie )
-			continue;
-
-		//hasn't sent a movement packet, could be irc bot for example
-		if (!cl->moved)
-			continue;
-
-		if (cl->state == cs_spawned)
-		{
-			// MH: doing things a bit differently here
-			if (cl->initialRealTime)
-			{
-				diff = cl->totalMsecUsed - (cl->netchan.last_received - cl->initialRealTime);
-				if (diff > 0)
-				{
-					if (cl->commandMsecOverflowCount < 0)
-						cl->commandMsecOverflowCount = 0; // no accumulated time allowance
-					else
-						cl->commandMsecOverflowCount *= 0.97f; // allow a bit of leeway
-				}
-				cl->commandMsecOverflowCount += diff;
-
-				if (abs(diff) > 100)
-					Com_DPrintf ("%s has diff %d (%d %d) %.3f\n", cl->name, diff, cl->totalMsecUsed, (cl->netchan.last_received - cl->initialRealTime), cl->commandMsecOverflowCount);
-
-				if (sv_enforcetime->intvalue && sv_enforcetime_kick->value && cl->commandMsecOverflowCount > sv_enforcetime_kick->value * 1000 && !(cl->edict->svflags & SVF_NOCLIENT))
-				{
-					SV_KickClient (cl, "irregular timing (speed cheat?)", "You were kicked from the game for having irregular timing. This could be caused by excessive lag or other network conditions.\n");
-					continue;
-				}
-			}
-
-			cl->totalMsecUsed = 0;
-			cl->initialRealTime = cl->netchan.last_received;
-		}
-
-		cl->commandMsec = sv_msecs->intvalue;		// 1600 + some slop
+		if (cl->commandMsec < 0)
+			cl->commandMsec++;
+		else if (cl->commandMsec > 0)
+			cl->commandMsec--;
 	}
 }
 
@@ -2433,7 +2382,7 @@ static void SV_GamespyPacket(void)
 			{
 				len += Com_sprintf(buf + len, sizeof(buf) - len, "\\player_%d\\%s\\frags_%d\\%d\\ping_%d\\%d\\deaths_%d\\%d",
 					count, svs.clients[i].name, count, svs.clients[i].edict->client->ps.stats[STAT_FRAGS], count, svs.clients[i].ping, count, svs.clients[i].edict->client->ps.stats[STAT_DEPOSITED]);
-				if (g_features->intvalue & GMF_CLIENTTEAM)
+				if (svs.game_features & GMF_CLIENTTEAM)
 					len += Com_sprintf(buf + len, sizeof(buf) - len, "\\team_%d\\%d", count, svs.clients[i].edict->client->team);
 				count++;
 				if (len > sizeof(buf) - 140)
@@ -2730,7 +2679,7 @@ static void SV_CheckTimeouts (void)
 			// MH: don't start counting FPS until they are in the game
 			if (!cl->lastfpscheck || cl->state != cs_spawned)
 			{
-				cl->packetCount = 0;
+				cl->minpacket = cl->instantpackets = cl->packetCount = 0;
 				cl->lastfpscheck = curtime;
 			}
 			else if ((curtime - cl->lastfpscheck) >= 5000)
@@ -2739,33 +2688,33 @@ static void SV_CheckTimeouts (void)
 				cl->fps = (int)((float)cl->packetCount * 1000 / (int)(curtime - cl->lastfpscheck));
 
 				//r1ch: fps spam protection
-				// MH: modified to check/correct cl_maxfps before kicking if that fails to fix the problem
-				if (sv_fpsflood->intvalue && cl->fps > sv_fpsflood->intvalue)
+				if (sv_maxpps->intvalue && cl->fps - cl->instantpackets / 5 > sv_maxpps->intvalue) // MH: allow for instant packets
 				{
-					if (!cl->cl_maxfps)
-					{
-						MSG_BeginWriting (svc_stufftext);
-						MSG_WriteString ("cmd \177c \177fps $cl_maxfps\n");
-						SV_AddMessage (cl, true);
-					}
-					else
-						SV_KickClient (cl, va("too many packets/sec (%d)", cl->fps), va("You were kicked from the game for sending more than %d packets per second.\n", sv_fpsflood->intvalue));
+					// MH: check/correct cl_maxfps before kicking if that fails to fix the problem
+					if (!cl->cl_maxfps || cl->cl_maxfps > sv_maxpps->intvalue)
+						goto requestfps;
+					SV_KickClient(cl, va("too many packets/sec (%d)", cl->fps), va("You were kicked from the game for sending more than %d packets per second.\n", sv_maxpps->intvalue));
 				}
-				else if (sv_minpps->intvalue && cl->lastmessage > (svs.realtime - 500) && cl->fps < sv_minpps->intvalue)
+				// MH: enforce minimum FPS using shortest duration packet to avoid getting triggered by inconsistent client timing
+				else if (sv_minpps->intvalue && cl->minpacket > 1000 / sv_minpps->intvalue)
 				{
 					if (!cl->cl_maxfps)
-					{
-						MSG_BeginWriting (svc_stufftext);
-						MSG_WriteString ("cmd \177c \177fps $cl_maxfps\n");
-						SV_AddMessage (cl, true);
-					}
-					else
-						SV_KickClient (cl, va ("not enough packets/sec (%d)", cl->fps), va("You were kicked from the game for sending fewer than %d packets per second.\n", sv_minpps->intvalue));
+						goto requestfps;
+					SV_KickClient(cl, va("too few packets/sec (%d)", cl->fps), va("You were kicked from the game for sending fewer than %d packets per second.\n", sv_minpps->intvalue));
+				}
+				// MH: require clients to at least match the server's FPS to avoid very stuttery movement
+				else if (cl->minpacket > 1000 / sv_fps->intvalue)
+				{
+requestfps:
+					MSG_BeginWriting(svc_stufftext);
+					MSG_WriteString("cmd \177c \177fps $cl_maxfps\n");
+					SV_AddMessage(cl, true);
+					cl->cl_maxfps = -1;
 				}
 				else
 					cl->cl_maxfps = 0;
 
-				cl->packetCount = 0;
+				cl->minpacket = cl->instantpackets = cl->packetCount = 0;
 				cl->lastfpscheck = curtime;
 			}
 
@@ -2779,18 +2728,9 @@ static void SV_CheckTimeouts (void)
 			{
 				cl->idletime++;
 
-				//icky test
-				if (sv_predict_on_lag->intvalue && (cl->lastmessage < svs.realtime - 200) && cl->moved)
-				{
-					int old = cl->lastcmd.msec;
-					Com_DPrintf ("Lag predicting %s (lastMsg %d)\n", cl->name, svs.realtime - cl->lastmessage);
-					cl->lastcmd.msec = 100;
-					//SV_ClientThink (cl, cl->lastcmd);
-					ge->ClientThink (cl->edict, &cl->lastcmd);
-					cl->lastcmd.msec = old;
-				}
+				// MH: sv_predict_on_lag removed
 
-				if (sv_idlekick->intvalue && cl->idletime >= sv_idlekick->intvalue * 10)
+				if (sv_idlekick->intvalue && cl->idletime >= sv_idlekick->intvalue * sv_fps->intvalue) // MH: fixed to consider variable FPS
 				{
 					SV_KickClient (cl, "idling", "You have been disconnected due to inactivity.\n");
 					continue;
@@ -2836,21 +2776,21 @@ static void SV_CheckTimeouts (void)
 				int rate;
 				if (!dlrate)
 					dlrate = GetDownloadRate();
-				if (cl->patched)
+				if (cl->patched || cl->has_xdownload)
 					rate = dlrate;
 				else
 					rate = dlrate > 200 ? 200 : dlrate;
-				if (cl->downloadrate != rate && (cl->patched || (cl->cl_maxfps && cl->cl_maxfps != -1)))
+				if (cl->downloadrate != rate && (cl->patched || cl->has_xdownload || (cl->cl_maxfps && cl->cl_maxfps != -1)))
 				{
 					cl->downloadrate = rate;
 					MSG_BeginWriting (svc_stufftext);
-					MSG_WriteString (va(cl->patched ? "\177p dlr %d\n" : "set cl_maxfps %d\n", rate));
+					MSG_WriteString (va(cl->patched || cl->has_xdownload ? "\177p dlr %d 1\n" : "set cl_maxfps %d\n", rate));
 					SV_AddMessage (cl, true);
 				}
 				// give download tokens
-				cl->downloadtokens += rate / 10.f;
+				cl->downloadtokens += rate / sv_fps->value;
 				if (cl->downloadtokens > rate)
-					cl->downloadtokens = (float)rate;
+					cl->downloadtokens = rate;
 			}
 #endif
 		}
@@ -2896,11 +2836,7 @@ static void SV_RunGameFrame (void)
 	// compression can get confused when a client
 	// has the "current" frame
 	sv.framenum++;
-#if KINGPIN
-	sv.time = sv.framenum * 100;
-#else
 	sv.time = sv.framenum * (1000 / sv_fps->intvalue);
-#endif
 
 #if !KINGPIN
 	sv_tracecount = 0;
@@ -2922,11 +2858,15 @@ static void SV_RunGameFrame (void)
 		// never get more than one tic behind
 		if (sv.time < svs.realtime)
 		{
-			if (sv_showclamp->intvalue && sv.framenum > 1) // MH: 1st frame is always clamped
+			if (sv_showclamp->intvalue)
 				Com_Printf ("sv highclamp: %u < %d = %d\n", LOG_SERVER, sv.time, svs.realtime, svs.realtime - sv.time);
 			svs.realtime = sv.time;
 		}
 	}
+
+	// MH: update antilag state
+	if (sv_antilag->intvalue)
+		AntiLag_Update();
 
 #ifndef DEDICATED_ONLY
 	if (host_speeds->intvalue)
@@ -3051,30 +2991,6 @@ static void SV_CheckAutoIdle (void)
 	Cvar_ForceSet("g_idle", "1");
 }
 
-// MH: minimize memory usage when the server is empty
-static void SV_MinimizeMemory (void)
-{
-	int			i;
-	client_t	*cl;
-
-	if (!sv_minimize_memory->intvalue || !svs.client_entities)
-		return;
-
-	for (i=0,cl=svs.clients ; i<maxclients->intvalue ; i++,cl++)
-	{
-		if (cl->state)
-			return;
-	}
-
-	Z_Free (svs.client_entities);
-	svs.client_entities = NULL;
-
-#if KINGPIN
-	// clear download cache
-	ClearCachedDownloads();
-#endif
-}
-
 /*
 ==================
 SV_Frame
@@ -3134,19 +3050,10 @@ void SV_Frame (int msec)
 	if (!sv_timedemo->intvalue && svs.realtime < sv.time)
 	{
 		// never let the time get too far off
-#if KINGPIN
-		if (sv.time - svs.realtime > 100)
-#else
 		if (sv.time - svs.realtime > (1000 / sv_fps->intvalue))
-#endif
 		{
-			if (sv_showclamp->intvalue && sv.framenum > 0) // MH: 1st frame is always clamped
-				Com_Printf ("sv lowclamp: %u - %d = %d\n", LOG_SERVER, sv.time, svs.realtime, sv.time - svs.realtime);
-#if KINGPIN
-			svs.realtime = sv.time - 100;
-#else
+			// MH: don't bother logging this (sv_showclamp) as it happens at the start of every map
 			svs.realtime = sv.time - (1000 / sv_fps->intvalue);
-#endif
 		}
 
 #if !KINGPIN
@@ -3173,7 +3080,7 @@ void SV_Frame (int msec)
 
 		// MH: sleep until next heartbeat in idle mode
 		if (g_idle->intvalue)
-			NET_Sleep (public_server->intvalue ? svs.last_heartbeat + HEARTBEAT_SECONDS*1000 - curtime : INT_MAX);
+			NET_Sleep (public_server->intvalue ? svs.last_heartbeat + HEARTBEAT_SECONDS*1000 - curtime : 0x7fffffff);
 		else
 			NET_Sleep (sv.time - svs.realtime);
 
@@ -3185,17 +3092,11 @@ void SV_Frame (int msec)
 		return;
 	}
 
-	// MH: measure frame delay
-	if (sv.framenum > 0)
 	{
+		// MH: measure frame delay
 		int d = svs.realtime - sv.time;
-#if KINGPIN
-		int i = (sv.framenum / 10) % 30;
-		if (!(sv.framenum % 10))
-#else
 		int i = (sv.framenum / sv_fps->intvalue) % 30;
 		if (!(sv.framenum % sv_fps->intvalue))
-#endif
 			sv.frame_delays[i] = 0;
 		if (sv.frame_delays[i] < d)
 			sv.frame_delays[i] = d;
@@ -3242,9 +3143,6 @@ void SV_Frame (int msec)
 
 	// MH: check auto-idle mode
 	SV_CheckAutoIdle ();
-
-	// MH: minimize memory usage
-	SV_MinimizeMemory ();
 
 	//have to check this here for possible listen servers loading DLLs and stuff
 	//during server execution
@@ -3491,9 +3389,11 @@ static void _g_idle_changed (cvar_t *var, char *oldvalue, char *newvalue)
 		if (SV_CountPlayers())
 		{
 			if (sv_gamedebug->intvalue)
-				Com_Printf ("GAME WARNING: Attempt to activate g_idle while server is not empty.\n", LOG_SERVER|LOG_WARNING|LOG_GAMEDEBUG);
-			if (sv_gamedebug->intvalue > 1)
-				Sys_DebugBreak ();
+			{
+				Com_Printf("GAME WARNING: Attempt to activate g_idle while server is not empty.\n", LOG_SERVER | LOG_WARNING | LOG_GAMEDEBUG);
+				if (sv_gamedebug->intvalue > 1)
+					Sys_DebugBreak();
+			}
 
 			Cvar_ForceSet (var->name, "0");
 		}
@@ -3515,7 +3415,7 @@ static void _geoipdb_changed (cvar_t *var, char *oldvalue, char *newvalue)
 {
 	if (mmdb.filename)
 		MMDB_close(&mmdb);
-	if (newvalue[0] && ((g_features->intvalue & GMF_WANT_COUNTRY) || sv_show_connections->intvalue))
+	if (newvalue[0] && ((svs.game_features & GMF_WANT_COUNTRY) || sv_show_connections->intvalue))
 	{
 		int status = MMDB_open(newvalue, MMDB_MODE_MMAP, &mmdb);
 		if (!status)
@@ -3598,10 +3498,7 @@ void SV_Init (void)
 
 	//r1: default 1
 	sv_enforcetime = Cvar_Get ("sv_enforcetime", "1", 0);
-	sv_enforcetime->help = "Enforce time movements to prevent speed hacking. Default 1.\n0: Disabled\n1: Enabled, prevent excess movement (and kick depending on sv_enforcetime_kick)\n";
-	// MH: a separate kick option is needed for Kingpin because most mods reset sv_enforcetime to 1
-	sv_enforcetime_kick = Cvar_Get ("sv_enforcetime_kick", "0", 0);
-	sv_enforcetime_kick->help = "Kick clients that exceed this many seconds of time offset. Default 0.\n0: Disabled\n1+: Enabled (increase value to reduce false positives from lag)\n";
+	sv_enforcetime->help = "Enforce time movements to prevent speed hacking. Default 1.\n0: Disabled\n1: Enabled, prevent excess movement\n";
 
 #ifndef NO_SERVER
 #if KINGPIN
@@ -3702,12 +3599,9 @@ void SV_Init (void)
 	sv_connectmessage = Cvar_Get ("sv_connectmessage", "", 0);
 	sv_connectmessage->help = "Message to show to clients after they connect (prior to auto downloading and entering the game). Default empty.\n";
 
-	//r1: nocheat visibility check support (cpu intensive -- warning)
-	sv_nc_visibilitycheck = Cvar_Get ("sv_nc_visibilitycheck", "0", 0);
-	sv_nc_visibilitycheck->help = "Attempt to calculate player visibility server-side to thwart wall-hacks and other cheats. Default 0.\n";
-
-	sv_nc_clientsonly = Cvar_Get ("sv_nc_clientsonly", "1", 0);
-	sv_nc_clientsonly->help = "Only apply sv_nc_visibilitycheck checking to other players. Default 1.\n";
+	// MH: new option combining sv_nc_visibilitycheck & sv_nc_clientsonly
+	sv_antiwallhack = Cvar_Get ("sv_antiwallhack", "1", CVAR_SERVERINFO);
+	sv_antiwallhack->help = "Don't send entities that aren't visible to thwart wallhacks and other cheats. Default 1.\n0: Disabled\n1: Enabled on players\n2: Enabled on all but bmodels\n";
 
 #if !KINGPIN
 	//r1: http dl server
@@ -3724,10 +3618,6 @@ void SV_Init (void)
 	sv_max_download_size->help = "Maximum file size in bytes that a client may attempt to auto download. Default 8388608 (8MB).\n";
 #endif
 
-	//r1: max backup packets to allow from lagged clients (id.default=20)
-	sv_max_netdrop = Cvar_Get ("sv_max_netdrop", "20", 0);
-	sv_max_netdrop->help = "Maximum number of movements to replay from lagged clients. Lower this to limit 'warping' effects. Default 20.\n";
-
 	//r1: don't respond to status requests
 	sv_hidestatus = Cvar_Get ("sv_hidestatus", "0", 0);
 	sv_hidestatus->help = "Don't respond at all to requests for information from server browsers. Default 0.\n";
@@ -3737,17 +3627,12 @@ void SV_Init (void)
 	sv_hideplayers->help = "Hide information about who is playing from server browsers. Default 0.\n";
 
 	//r1: kick high fps users flooding packets
-	// MH: modified to check cl_maxfps before kicking
-	sv_fpsflood = Cvar_Get ("sv_maxpps", "0", 0); // MH: renamed from "sv_fpsflood"
-	sv_fpsflood->help = "Limit users to sending this many packets/sec (tied to the client's cl_maxfps cvar) and kick if they persistently exceed it. 0 means no limit. Default 0.\n";
+	sv_maxpps = Cvar_Get ("sv_maxpps", "0", 0); // MH: renamed from "sv_fpsflood"
+	sv_maxpps->help = "Limit users to sending this many packets/sec (tied to the client's cl_maxfps cvar) and kick if they persistently exceed it. 0 means no limit. Default 0.\n";
 
 	//r1: randomize starting framenum to thwart map timers
 	sv_randomframe = Cvar_Get ("sv_randomframe", "0", 0);
 	sv_randomframe->help = "Randomize the server framenumber on starting to prevent clients from being able to tell how long the map has been running. Default 0.\n";
-
-	//r1: msecs to give clients
-	sv_msecs = Cvar_Get ("sv_msecs", "1800", 0);
-	sv_msecs->help = "Milliseconds of movement to allow per client per 16 frames. You shouldn't need to change this unless you know why. Default 1800.\n";
 
 #if !KINGPIN
 	//r1: nocheat parser shit
@@ -3806,11 +3691,9 @@ void SV_Init (void)
 	sv_strict_userinfo_check = Cvar_Get ("sv_strict_userinfo_check", "1", 0);
 	sv_strict_userinfo_check->help = "Force client userinfo to conform to the userinfo specifications. This will prevent colored names amongst other things. Default 1.\n";
 
-#if !KINGPIN
 	//r1: method to calculate pings. 0 = disable entirely, 1 = average, 2 = min
 	sv_calcpings_method = Cvar_Get ("sv_calcpings_method", "1", 0);
 	sv_calcpings_method->help = "Method used to calculate displayed pings. Default 1.\n0: Disable ping calculations completely\n1: Average of packets (default Q2 method)\n2: Best of packets (increased accuracy under normal network conditions)\n";
-#endif
 
 	//r1: disallow mod to set serverinfo via Cvar_Get?
 	sv_no_game_serverinfo = Cvar_Get ("sv_no_game_serverinfo", "0", 0);
@@ -3901,10 +3784,6 @@ void SV_Init (void)
 	sv_show_name_changes = Cvar_Get ("sv_show_name_changes", "0", 0);
 	sv_show_name_changes->help = "Broadcast player name changes to all players on the server. Default 0.\n";
 
-	// MH: log connecting client userinfo
-	sv_log_connectinfo = Cvar_Get ("sv_log_connectinfo", "0", 0);
-	sv_log_connectinfo->help = "Log connecting client userinfo. Default 0.\n";
-
 	// MH: handle name clashes?
 	sv_unique_names = Cvar_Get ("sv_unique_names", "1", 0);
 	sv_unique_names->help = "Modify the name (append a number) of a player that tries to use the same name as another player on the server. Default 1.\n";
@@ -3922,10 +3801,6 @@ void SV_Init (void)
 	//r1: enhanced setplayer code?
 	sv_enhanced_setplayer = Cvar_Get ("sv_enhanced_setplayer", "0", 0);
 	sv_enhanced_setplayer->help = "Allow use of partial names in the kick, dumpuser, etc commands. Default 0.\n";
-
-	//r1: test lag stuff
-	sv_predict_on_lag = Cvar_Get ("sv_predict_on_lag", "0", 0);
-	sv_predict_on_lag->help = "Try to predict movement of lagged players to avoid frozen/warping players (experimental). Default 0.\n";
 
 	sv_format_string_hack = Cvar_Get ("sv_format_string_hack", "0", 0);
 	sv_format_string_hack->help = "Remove %% from user-supplied strings to mitigate format string vulnerabilities in the Game DLL. Default 0.\n";
@@ -3945,10 +3820,10 @@ void SV_Init (void)
 	sv_redirect_address = Cvar_Get ("sv_redirect_address", "", 0);
 	sv_redirect_address->help = "Address to redirect clients to if the server is full. Can be a hostname or IP. Default empty.\n";
 
-#if !KINGPIN
 	sv_fps = Cvar_Get ("sv_fps", "10", CVAR_LATCH);
-	sv_fps->help = "FPS to run server at. Do not touch unless you know what you're doing. Default 10.\n";
+	sv_fps->help = "FPS to run server at. Requires support in the Game DLL. Default 10.\n";
 
+#if !KINGPIN
 	sv_max_player_updates = Cvar_Get ("sv_max_player_updates", "2", 0);
 	sv_max_player_updates->help = "Maximum number of extra player updates to send in between game frames. Default 2.\n";
 #endif
@@ -3977,9 +3852,9 @@ void SV_Init (void)
 #endif
 
 #if KINGPIN
-	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTPOV | GMF_WANT_ALL_DISCONNECTS | GMF_CLIENTTEAM | GMF_CLIENTNOENTS | GMF_WANT_COUNTRY), CVAR_NOSET);
+	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTPOV | GMF_WANT_ALL_DISCONNECTS | GMF_CLIENTTEAM | GMF_CLIENTNOENTS | GMF_WANT_COUNTRY | GMF_VARIABLE_FPS), CVAR_NOSET);
 #else
-	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTNUM | GMF_WANT_ALL_DISCONNECTS | GMF_PROPERINUSE | GMF_WANT_COUNTRY), CVAR_NOSET);
+	sv_features = Cvar_Get ("sv_features", va("%d", GMF_CLIENTNUM | GMF_WANT_ALL_DISCONNECTS | GMF_PROPERINUSE | GMF_WANT_COUNTRY | GMF_VARIABLE_FPS), CVAR_NOSET);
 #endif
 	sv_features->help = "Read-only bitmask of extended server features for the Game DLL. Do not modify.\n";
 
@@ -3990,6 +3865,17 @@ void SV_Init (void)
 	sv_no_zoom = Cvar_Get ("sv_no_zoom", "0", 0);
 	sv_no_zoom->help = "Disable zooming-in by setting fov below 90. Default 0.\n";
 
+	// MH: antilag
+#if KINGPIN
+	sv_antilag = Cvar_Get("sv_antilag", "1", CVAR_SERVERINFO);
+	sv_antilag->help = "Anti-lag processing for instant hit weapons. Default 1.\n0: Disabled\n1: Enabled with 500ms limit\n2+: Enabled with specified limit\n";
+#else
+	sv_antilag = Cvar_Get("sv_antilag", "0", CVAR_SERVERINFO);
+	sv_antilag->help = "Anti-lag processing for instant hit weapons. Default 0.\n0: Disabled\n1: Enabled with 500ms limit\n2+: Enabled with specified limit\n";
+#endif
+	sv_antilagspec = Cvar_Get("sv_antilagspec", "0", 0);
+	sv_antilagspec->help = "Enable anti-lag processing for eyecam spectators. Default 0.\n";
+
 	// MH: idle mode that suspends the game when a server is empty for minimal CPU usage
 	g_idle = Cvar_Get ("g_idle", "0", CVAR_NOSET);
 	g_idle->changed = _g_idle_changed;
@@ -3997,10 +3883,6 @@ void SV_Init (void)
 	// MH: automatically enable idle mode when the server is empty
 	sv_autoidle = Cvar_Get ("sv_autoidle", "0", 0);
 	sv_autoidle->help = "Suspend the game when the server is empty. Default 0.\n";
-
-	// MH: minimize memory usage option
-	sv_minimize_memory = Cvar_Get ("sv_minimize_memory", "0", 0);
-	sv_minimize_memory->help = "Minimize memory usage when the server is empty. Default 0.\n";
 
 	// MH: GeoIP database
 	sv_geoipdb = Cvar_Get ("sv_geoipdb", Sys_FileLength("GeoLite2-Country.mmdb") > 0 ? "GeoLite2-Country.mmdb" : "", 0);
@@ -4118,9 +4000,6 @@ void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing)
 
 		Z_Free (svs.clients);
 	}
-
-	if (svs.client_entities)
-		Z_Free (svs.client_entities);
 
 	if (svs.demofile)
 		fclose (svs.demofile);

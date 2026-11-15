@@ -97,7 +97,7 @@ typedef struct
 	qboolean	attractloop;		// running cinematics and demos for the local system only
 	qboolean	loadgame;			// client begins should reuse existing entity
 
-	uint32		time;				// always sv.framenum * 100 msec
+	uint32		time;				// always sv.framenum * (1000 / sv_fps) msec
 	int			framenum;
 
 	char		name[MAX_QPATH];			// map name, or cinematic name
@@ -127,6 +127,10 @@ typedef struct
 
 	// MH: recent frame delays
 	int			frame_delays[30];
+
+	// MH: antilag last trace info
+	int			antilag_lastclient;		// the attacker
+	vec3_t		antilag_lastdelta;		// delta-position of hit
 } server_t;
 
 //qboolean RateLimited (ratelimit_t *limit, int maxCount);
@@ -170,6 +174,16 @@ typedef struct
 	vec3_t	origin_saved;
 } pmovestatus_t;
 
+// MH: antilag
+typedef struct
+{
+	uint32	time;
+	vec3_t	origin;
+	vec3_t	mins;
+	vec3_t	maxs;
+} antilag_state_t;
+#define NUM_ANTILAG_HISTORY 20
+
 #if KINGPIN
 // MH: compressed/cached download
 typedef struct download_t
@@ -181,6 +195,7 @@ typedef struct download_t
 	int offset;
 	int compsize;
 	byte *compbuf;
+	int compres;
 	int refc;
 	int fd;
 	intptr_t thread;
@@ -223,6 +238,8 @@ typedef struct client_s
 
 	client_frame_t	frames[UPDATE_BACKUP];	// updates can be delta'd from here
 
+	int				oldframes;			// MH: sequential frames too old to be delta'd from
+
 	FILE			*download;			// file being downloaded (MH: changed void* to FILE*)
 	int				downloadstart;		// MH: file start offset (for paks)
 	int				downloadsize;		// total bytes (can't use EOF because of paks)
@@ -235,6 +252,7 @@ typedef struct client_s
 	float			downloadtokens;		// MH: download tokens (to enforce rate)
 	download_t		*downloadcache;		// MH: compressed/cached file
 	qboolean		downloadpak;		// MH: download is a pak
+	qboolean		has_xdownload;		// MH: svc_xdownload is supported
 #else
 	//r1: compress downloads?
 	qboolean		downloadCompressed;
@@ -242,7 +260,7 @@ typedef struct client_s
 
 	char			*downloadFileName;
 
-	int				lastmessage;		// sv.framenum when packet was last received
+	int				lastmessage;		// svs.realtime when packet was last received
 
 	uint32	 		challenge;			// challenge of this user, randomly generated
 
@@ -259,13 +277,15 @@ typedef struct client_s
 	// MH: compression enabled
 	qboolean		compress;
 
+	// MH: variable FPS is supported
+	qboolean		has_varfps;
+
+	// MH: PM_SnapPosition fix enabled
+	qboolean		has_snapfix;
+
 	// MH: curse sounds disabled
 	uint32			nocurse;
 #endif
-
-	//r1: number of times they've commandMsec underflowed (if this gets excessive then
-	//they can be dropped)
-	float			commandMsecOverflowCount;
 
 	//r1: number of consecutive nodelta frames
 	uint32			nodeltaframes;
@@ -280,50 +300,69 @@ typedef struct client_s
 	uint32			notes;
 
 	//r1: number of packets received over last 5 seconds
-	int							packetCount;
+	int				packetCount;
+
+	int				instantpackets;		// MH: instant/early packets
+	int				minpacket;			// MH: shortest duration packet
+	unsigned		lastfpscheck;		// MH: time of last check
 
 	//r1: estimated FPS
-	int							fps;
+	int				fps;
 
 	//r1: number of frames since last activity
-	int							idletime;
+	int				idletime;
 
-#if !KINGPIN
 	//r1: version string
-	char						*versionString;
-#endif
+	char			*versionString;
 
-	char						reconnect_var[32];
-	char						reconnect_value[32];
-	qboolean					reconnect_done;
+	char			reconnect_var[32];
+	char			reconnect_value[32];
+	qboolean		reconnect_done;
 
-	messagelist_t				*messageListData;
-	messagelist_t				*msgListStart;
-	messagelist_t				*msgListEnd;
+	messagelist_t	*messageListData;
+	messagelist_t	*msgListStart;
+	messagelist_t	*msgListEnd;
 
-	qboolean					moved;
+	qboolean		moved;
 
-#if !KINGPIN
-	unsigned long				settings[CLSET_MAX];
-#endif
-	unsigned					totalMsecUsed;
-	unsigned					initialRealTime;
+	unsigned long	settings[CLSET_MAX];
 
 	// MH: dead r1ch.net anticheat stuff removed
 
-	int							spawncount;
+	int				spawncount;
 
 #if !KINGPIN
-	unsigned					last_incoming_sequence;
-	unsigned					player_updates_sent;
+	unsigned		last_incoming_sequence;
+	unsigned		player_updates_sent;
 #endif
 
-	pmovestatus_t				current_move;
+	pmovestatus_t	current_move;
 
-#if !KINGPIN
-	//ugly hack for variable FPS support dropping s.event
-	int							entity_events[MAX_EDICTS];
-#endif
+	// MH: client-private entity information
+	struct
+	{
+		byte		event;				// event to be sent in next frame
+		byte		muzzleflash;		// muzzleflash to be sent in next frame
+		byte		hidden;				// hidden by sv_antiwallhack: 1=model removed, 2=entity removed
+		vec3_t		hidden_origin;		// hidden origin
+	} entity_state[MAX_EDICTS];
+
+	// MH: entities hidden by sv_antiwallhack
+#define MAX_HIDDEN_ENTITIES 32
+	struct
+	{
+		int			entnum;
+		int			framenum;
+	} hidden_entities[MAX_HIDDEN_ENTITIES];
+
+	// MH: framenum divisor
+	int				framediv;
+
+	// MH: frame entity states (replaces svs.client_entities/etc)
+	uint32	 		num_entities;
+	uint32 			next_entities;
+	entity_state_t	*entities;
+	int				invalid_entities;
 
 	// MH: new entities (excluding players) in current frame
 	int				new_entities;
@@ -332,28 +371,29 @@ typedef struct client_s
 	char			layout[1024];
 	int				layout_unreliable;
 
-	// MH: cl_maxfps value for sv_fpsflood/sv_minpps checks
+	// MH: cl_maxfps cvar value
 	int				cl_maxfps;
-	unsigned		lastfpscheck;
 
 	// MH: connection quality
 	float			quality;
-	unsigned		quality_last;
 	int				quality_acc;
-
-#if KINGPIN
-	// MH: ping for current usercmd
-	int				currentping;
-#endif
+	unsigned		lastcmd_time;
 
 	// MH: recent usercmd delays
 	int				cmd_delays[20];
 	int				cmd_delayindex;
+	int				cmd_lastinstant;
 
 	// MH: demo recording
 	char			demoname[MAX_QPATH];
 	FILE			*demofile;
 	unsigned		demostart;
+
+	// MH: antilag
+	int				antilag_time;
+	int				antilag_head;
+	antilag_state_t antilag_history[NUM_ANTILAG_HISTORY];
+	antilag_state_t antilag_saved;
 } client_t;
 
 // a client can leave the server in one of four ways:
@@ -395,11 +435,6 @@ typedef struct
 											// used to check late spawns
 
 	client_t	*clients;					// [maxclients->value];
-	uint32 		num_client_entities;		// maxclients->value*UPDATE_BACKUP*MAX_PACKET_ENTITIES
-	uint32 		next_client_entities;		// next client_entity to use
-	entity_state_t	*client_entities;		// [num_client_entities]
-
-	unsigned	last_playerupdate;
 
 	int			last_heartbeat;
 
@@ -454,10 +489,8 @@ extern	cvar_t		*sv_max_download_size;
 extern	cvar_t		*sv_downloadserver;
 #endif
 
-extern	cvar_t		*sv_nc_visibilitycheck;
-extern	cvar_t		*sv_nc_clientsonly;
-
-extern	cvar_t		*sv_max_netdrop;
+// MH: new option combining sv_nc_visibilitycheck & sv_nc_clientsonly
+extern	cvar_t		*sv_antiwallhack;
 
 extern	cvar_t		*sv_enforcetime;
 
@@ -512,7 +545,6 @@ extern	edict_t		*sv_player;
 
 extern	cvar_t		*sv_enhanced_setplayer;
 
-extern	cvar_t		*sv_predict_on_lag;
 extern	cvar_t		*sv_format_string_hack;
 
 extern	cvar_t		*sv_lag_stats;
@@ -547,14 +579,15 @@ extern	cvar_t	*allow_download_others;
 #endif
 
 // MH: for cl_maxfps checks
-extern cvar_t	*sv_fpsflood;
+extern cvar_t	*sv_maxpps;
 extern cvar_t	*sv_minpps;
 
 // MH: disable fov zooming
 extern cvar_t	*sv_no_zoom;
 
-// MH: minimize memory usage
-extern cvar_t	*sv_minimize_memory;
+// MH: antilag
+extern cvar_t	*sv_antilag;
+extern cvar_t	*sv_antilagspec;
 
 // MH: GeoIP database
 extern cvar_t	*sv_geoipdb;
@@ -621,15 +654,15 @@ extern cvar_t	*sv_allownodelta;
 extern cvar_t	*sv_deny_q2ace;
 
 extern cvar_t	*sv_gamedebug;
-#if !KINGPIN
-extern cvar_t	*sv_calcpings_method;
 
+extern cvar_t	*sv_calcpings_method;
+#if !KINGPIN
 extern cvar_t	*sv_optimize_deltas;
 
 extern cvar_t	*sv_disallow_download_sprites_hack;
+#endif
 
 extern cvar_t	*sv_fps;
-#endif
 
 //void Master_Heartbeat (void);
 //void Master_Packet (void);
@@ -710,10 +743,14 @@ void SV_ClearMessageList (client_t *client);
 void SV_Nextserver (void);
 void SV_ExecuteClientMessage (client_t *cl);
 
+// MH: set client's update rate
+void SetClientUpdateRate(client_t *cl, int fps);
+
 // MH: close a download
 void SV_CloseDownload(client_t *cl);
 
 #if KINGPIN
+qboolean CheckCachedDownload(download_t *download);
 void ClearCachedDownloads();
 void PushDownload (client_t *cl, qboolean start);
 int GetDownloadRate();
@@ -750,7 +787,12 @@ void SV_InitGameProgs (void);
 void SV_ShutdownGameProgs (void);
 void SV_InitEdict (edict_t *e);
 
-
+//
+// sv_antilag.c
+//
+void AntiLag_Update();
+void AntiLag_Start(edict_t *ent, qboolean useping);
+void AntiLag_Finish(trace_t *tr);
 
 //============================================================
 
@@ -814,6 +856,7 @@ struct blackhole_s
 	blackhole_t		*next;
 	uint32			ip;
 	uint32			mask;
+	// MH: the above must match netblock_s
 	int				method;
 	char			reason[128];
 	ratelimit_t		ratelimit;
@@ -873,6 +916,9 @@ extern	unsigned int		sv_tracecount;
 qboolean StringIsNumeric (const char *s);
 uint32 CalcMask (int32 bits);
 
+// MH: IP and mask to string
+char *IPMaskToString(uint32 ip, uint32 mask);
+
 extern netblock_t	blackhole_exceptions;
 
 // MH: dead r1ch.net anticheat stuff removed
@@ -911,3 +957,6 @@ extern cvar_t	*g_features;
 #else
 #define GMF_WANT_COUNTRY	0x200 // 0x400 conflicts with q2pro's GMF_ENHANCED_SAVEGAMES
 #endif
+
+// MH: game supports variable server FPS (sv_fps) and wants framerate gclient_s field
+#define GMF_VARIABLE_FPS	0x800

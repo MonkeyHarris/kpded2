@@ -91,11 +91,6 @@ Netchan_Init
 */
 void Netchan_Init (void)
 {
-	int		port;
-
-	// pick a port value that should be nice and random
-	port = (int)(random() * 0xFFFF);
-
 	showpackets = Cvar_Get ("showpackets", "0", 0);
 	showdrop = Cvar_Get ("showdrop", "0", 0);
 
@@ -459,7 +454,8 @@ qboolean Netchan_Process (netchan_t *chan, sizebuf_t *msg)
 	// MH: use acknowledgements to measure server->client packet loss (replaces sv_lag_stats option)
 	if (sequence_ack > chan->incoming_acknowledged)
 	{
-		if (chan->countacks && (curtime - chan->last_received < 90 || sequence_ack == chan->incoming_acknowledged + 1))
+		extern cvar_t *sv_fps;
+		if (chan->countacks && (curtime - chan->last_received < 900 / sv_fps->intvalue || sequence_ack == chan->incoming_acknowledged + 1))
 		{
 			chan->out_total += sequence_ack - chan->incoming_acknowledged;
 			chan->out_dropped += sequence_ack - chan->incoming_acknowledged - 1;

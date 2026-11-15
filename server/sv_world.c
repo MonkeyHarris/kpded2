@@ -117,10 +117,10 @@ static areanode_t *SV_CreateAreaNode (int depth, const vec3_t mins, const vec3_t
 	
 	anode->dist = 0.5f * (maxs[anode->axis] + mins[anode->axis]);
 
-	FastVectorCopy (*mins, mins1);	
-	FastVectorCopy (*mins, mins2);	
-	FastVectorCopy (*maxs, maxs1);	
-	FastVectorCopy (*maxs, maxs2);	
+	FastVectorCopy (mins, mins1);	
+	FastVectorCopy (mins, mins2);	
+	FastVectorCopy (maxs, maxs1);	
+	FastVectorCopy (maxs, maxs2);	
 	
 	maxs1[anode->axis] = mins2[anode->axis] = anode->dist;
 	
@@ -794,6 +794,10 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 {
 	int			i;
 	moveclip_t	clip;
+	qboolean	antilag;
+
+	// MH: reset antilag trace info
+	sv.antilag_lastclient = 0;
 
 	if (!mins)
 		mins = vec3_origin;
@@ -836,8 +840,8 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	clip.maxs = maxs;
 	clip.passedict = passedict;
 
-	FastVectorCopy (*mins, clip.mins2);
-	FastVectorCopy (*maxs, clip.maxs2);
+	FastVectorCopy (mins, clip.mins2);
+	FastVectorCopy (maxs, clip.maxs2);
 	
 	// create the bounding box of the entire move
 	//SV_TraceBounds ( start, clip.mins2, clip.maxs2, end, clip.boxmins, clip.boxmaxs );
@@ -855,8 +859,24 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 		}
 	}
 
+	// MH: move other clients to where they were when a shot was fired with antilag enabled
+	antilag = sv_antilag->intvalue // antilag enabled
+		&& (contentmask & MASK_SHOT) == MASK_SHOT // probably tracing a shot
+		&& passedict && passedict->s.number > 0 && passedict->s.number <= maxclients->intvalue // for a client
+		&& !(passedict->svflags & SVF_DEADMONSTER) // they aren't dead (skip bloodpool traces)
+		&& VectorCompare(maxs, vec3_origin); // no volume (skip flashlight traces)
+	if (antilag)
+	{
+		sv.antilag_lastclient = passedict->s.number;
+		AntiLag_Start(passedict, false);
+	}
+
 	// clip to other solid entities
 	SV_ClipMoveToEntities ( &clip );
+
+	// MH: move clients back to current positions
+	if (antilag)
+		AntiLag_Finish(&clip.trace);
 
 	return clip.trace;
 }

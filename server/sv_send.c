@@ -23,41 +23,77 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #if KINGPIN
 // MH: compress a buffer into a svc_cpacket message
-int CompressBuffer(byte *in, int inlen, sizebuf_t *out)
+qboolean CompressBuffer(byte *in, int inlen, sizebuf_t *out, qboolean multi)
 {
-	static z_stream zs = { 0 };
-	int maxout, res;
+	static z_stream zs;
+	static unsigned lastblock; // bit position of last block
+	unsigned thisblock;
+	int res, pending;
 
-	if (inlen < 60)
-		return 0;
-	maxout = out->maxsize - out->cursize;
-	if (maxout >= inlen)
-		maxout = inlen - 1; // require size reduction
-
-	if (sv_compress->intvalue > Z_BEST_COMPRESSION)
-		Cvar_Set("sv_compress", va("%d", Z_BEST_COMPRESSION));
-
-	if (!zs.next_in)
-		deflateInit2(&zs, sv_compress->intvalue, Z_DEFLATED, -12, 8, Z_DEFAULT_STRATEGY);
-	else
+	if (!multi || !out->cursize) // start a new compression
 	{
-		deflateReset(&zs); // reuse stream to save time
-		if (sv_compress->modified)
-			deflateParams(&zs, sv_compress->intvalue, Z_DEFAULT_STRATEGY);
+		if (inlen < 60 || out->maxsize - out->cursize < 9)
+			return false;
+
+		if (sv_compress->intvalue > Z_BEST_COMPRESSION)
+			Cvar_Set("sv_compress", va("%d", Z_BEST_COMPRESSION));
+		if (!zs.next_out)
+			deflateInit2(&zs, sv_compress->intvalue, Z_DEFLATED, -12, 8, Z_DEFAULT_STRATEGY);
+		else
+		{
+			deflateReset(&zs);
+			if (sv_compress->modified)
+				deflateParams(&zs, sv_compress->intvalue, Z_DEFAULT_STRATEGY);
+		}
+		sv_compress->modified = false;
+
+		zs.next_out = out->data + out->cursize + 3; // 3 bytes for svc_cpacket header
+		zs.avail_out = out->maxsize - out->cursize;
+		if (zs.avail_out >= inlen)
+			zs.avail_out = inlen - 1; // require size reduction
+		zs.avail_out -= 3;
 	}
-	sv_compress->modified = false;
+	else // continue a multi-block compression
+	{
+		if (!zs.avail_out)
+			return false; // done
+		if (zs.total_in + inlen > 8192)
+			return false; // the patch has an 8K limit
+	}
 
 	zs.next_in = in;
 	zs.avail_in = inlen;
-	zs.next_out = out->data + out->cursize + 3; // leave 3 bytes for svc_cpacket header
-	zs.avail_out = maxout - 3;
-	res = deflate(&zs, Z_FINISH);
-	if (res != Z_STREAM_END)
-		return 0;
-	SZ_WriteByte(out, svc_cpacket);
-	SZ_WriteShort(out, zs.total_out);
-	out->cursize += zs.total_out;
-	return zs.total_out + 3;
+	if (!multi) // single compression
+	{
+		res = deflate(&zs, Z_FINISH);
+		if (res != Z_STREAM_END)
+			return false;
+		SZ_WriteByte(out, svc_cpacket);
+		SZ_WriteShort(out, zs.total_out);
+		out->cursize += zs.total_out;
+	}
+	else // multi-block compression
+	{
+		deflatePending(&zs, NULL, &pending);
+		thisblock = zs.total_out * 8 + pending;
+		res = deflate(&zs, in ? Z_BLOCK : Z_FINISH);
+		if (!in || res != Z_OK || !zs.avail_out)
+		{
+			if (out->cursize)
+				out->data[3 + lastblock / 8] |= 1 << (lastblock & 7); // set BFINAL bit on last block
+			zs.avail_out = 0; // accept no more data
+			return false;
+		}
+		deflatePending(&zs, NULL, &pending);
+		res = zs.total_out + (pending != 0); // include space for pending bits
+		out->data[0] = svc_cpacket;
+		out->data[1] = res & 0xff;
+		out->data[2] = res >> 8;
+		out->cursize = 3 + res;
+		lastblock = thisblock;
+		zs.avail_out = out->maxsize - 3 - zs.total_out; // expand to full output buffer
+	}
+	return true;
 }
 #endif
 
@@ -185,7 +221,11 @@ void EXPORT SV_BroadcastPrintf (int level, const char *fmt, ...)
 	// echo to console
 	if (dedicated->intvalue)
 	{
+#if KINGPIN
+		if ((level & 3) == PRINT_CHAT)
+#else
 		if (level == PRINT_CHAT)
+#endif
 			Com_Printf ("%s", LOG_SERVER|LOG_CHAT, string);
 		else
 			Com_Printf ("%s", LOG_SERVER, string);
@@ -269,10 +309,10 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 	if (cl->nodata && !reliable)
 		return;
 
+	// MH: check layout messages aren't bigger than the client can handle, and drop duplicates
 	data = MSG_GetData();
 	if (data[0] == svc_layout)
 	{
-		// MH: check layout messages aren't bigger than the client can handle
 		if (MSG_GetLength() > 1025)
 		{
 			if (sv_gamedebug->intvalue)
@@ -286,7 +326,6 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 			MSG_GetRawMsg()->cursize = 1025;
 		}
 
-		// MH: drop duplicate layout messages
 		if (!strcmp(data + 1, cl->layout) && (!reliable || !cl->layout_unreliable))
 			return;
 		strncpy(cl->layout, data + 1, sizeof(cl->layout) - 1);
@@ -363,6 +402,15 @@ static void SV_AddMessageSingle (client_t *cl, qboolean reliable)
 				SV_MSGListIntegrityCheck (cl);
 			}
 		}
+	}
+	// MH: undo antilag move for blood (unless in eyecam) so it's seen at victim's current position
+	else if (next->data[0] == svc_temp_entity && sv.antilag_lastclient && !VectorCompare(sv.antilag_lastdelta, vec3_origin)
+		&& !((svs.game_features & GMF_CLIENTNUM) && cl->edict->client->clientNum == sv.antilag_lastclient - 1 && sv_antilagspec->intvalue))
+	{
+		short *pos = (short*)(next->data + 2);
+		pos[0] += sv.antilag_lastdelta[0] * 8;
+		pos[1] += sv.antilag_lastdelta[1] * 8;
+		pos[2] += sv.antilag_lastdelta[2] * 8;
 	}
 
 #if KINGPIN
@@ -636,6 +684,16 @@ void EXPORT SV_Multicast (vec3_t /*@null@*/ origin, multicast_t to)
 				continue;
 		}
 
+		// MH: delay muzzleflashes until visibility checking for sv_antiwallhack
+		if (MSG_GetType() == svc_muzzleflash && sv_antiwallhack->intvalue > 0)
+		{
+			byte *data = MSG_GetData();
+			int e = *(unsigned short*)(data + 1);
+			if (e < ge->num_edicts)
+				client->entity_state[e].muzzleflash = data[3] + 1;
+			continue;
+		}
+
 		SV_AddMessageSingle (client, reliable);
 	}
 
@@ -675,7 +733,7 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 					float attenuation, float timeofs)
 {       
 	int			sendchan;
-    int			flags;
+    int			flags, clientflags;
     int			j;
 	int			ent;
 	vec3_t		origin_v;
@@ -685,17 +743,33 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 	qboolean	force_pos= false;
 	qboolean	calc_attn;
 
-	if (FLOAT_LT_ZERO(volume) || volume > 1.0f)
+	if (volume < 0 || volume > 1.0f)
 		Com_Error (ERR_DROP, "SV_StartSound: volume = %f", volume);
 
-	if (FLOAT_LT_ZERO(attenuation) || attenuation > 4)
+	if (attenuation < 0 || attenuation > 4)
 		Com_Error (ERR_DROP, "SV_StartSound: attenuation = %f", attenuation);
 
 //	if (channel < 0 || channel > 15)
 //		Com_Error (ERR_FATAL, "SV_StartSound: channel = %i", channel);
 
-	if (FLOAT_LT_ZERO(timeofs) || timeofs > 0.255f)
+	if (timeofs < 0 || timeofs > 0.255f)
 		Com_Error (ERR_DROP, "SV_StartSound: timeofs = %f", timeofs);
+
+#if KINGPIN
+	if (soundindex > 255)
+	{
+		if (sv_gamedebug->intvalue)
+		{
+			Com_Printf("GAME WARNING: Attempt to play sound with too high index %d.\n", LOG_WARNING | LOG_SERVER | LOG_GAMEDEBUG, soundindex);
+			if (sv_gamedebug->intvalue >= 2)
+				Sys_DebugBreak();
+		}
+		return;
+	}
+
+	if ((channel & 7) == CHAN_VOICE && entity->voice_pitch != 0 && entity->voice_pitch != 1)
+		timeofs = -entity->voice_pitch;
+#endif
 
 	ent = NUM_FOR_EDICT(entity);
 
@@ -739,7 +813,7 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 			|| (entity->solid == SOLID_BSP) 
 			|| origin) {
 			flags |= SND_POS;
-//			force_pos = true; // MH: disabled
+			force_pos = true;
 			}
 
 		// use the entity origin unless it is a bmodel or explicitly specified
@@ -763,7 +837,11 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 	flags |= SND_ENT;
 
 	if (timeofs)
+#if KINGPIN
+		flags |= timeofs < 0 ? SND_PITCH : SND_OFFSET;
+#else
 		flags |= SND_OFFSET;
+#endif
 
 	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
 	{
@@ -772,6 +850,9 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 		if (client->state != cs_spawned)
 			continue;
 
+		// MH: use a copy so that changes don't affect other clients
+		clientflags = flags;
+
 		if (use_phs)
 		{
 #if KINGPIN
@@ -779,13 +860,8 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 			if ((svs.game_features & GMF_CLIENTNOENTS) && client->edict->client->noents)
 				continue;
 #endif
-
-			if (force_pos)
-			{
-				flags |= SND_POS;
-			}
 			// MH: send only to clients in PVS
-			else if (use_phs == 2)
+			if (use_phs == 2)
 			{
 				if (!PF_inPVS (client->edict->s.origin, origin))
 					continue;
@@ -795,11 +871,19 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 				if (!PF_inPHS (client->edict->s.origin, origin))
 					continue;
 
-/*				if (!PF_inPVS (client->edict->s.origin, origin)) // MH: disabled
-					flags |= SND_POS;
-				else
-					flags &= ~SND_POS;*/
+				// MH: still check PHS with force_pos
+				if (!force_pos)
+				{
+					if (!PF_inPVS(client->edict->s.origin, origin))
+						clientflags |= SND_POS;
+					else
+						clientflags &= ~SND_POS;
+				}
 			}
+
+			// MH: always send position if entity is hidden because client doesn't know where it is
+			if (client->entity_state[ent].hidden == 2)
+				clientflags |= SND_POS;
 
 			//server side attenuation calculations, used on doors/plats to avoid multicasting over entire map
 			if (calc_attn)
@@ -815,7 +899,7 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 				distance = VectorNormalize(source_vec);
 				distance -= 80.0f;
 
-				if (FLOAT_LT_ZERO(distance))
+				if (distance < 0)
 					distance = 0;
 
 				distance *= distance_multiplier;
@@ -825,15 +909,15 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 				{
 #ifndef NPROFILE
 					svs.r1q2AttnBytes += 3;
-					if (flags & SND_VOLUME)
+					if (clientflags & SND_VOLUME)
 						svs.r1q2AttnBytes++;
-					if (flags & SND_ATTENUATION)
+					if (clientflags & SND_ATTENUATION)
 						svs.r1q2AttnBytes++;
-					if (flags & SND_OFFSET)
+					if (clientflags & SND_OFFSET)
 						svs.r1q2AttnBytes++;
-					if (flags & SND_ENT)
+					if (clientflags & SND_ENT)
 						svs.r1q2AttnBytes += 2;
-					if (flags & SND_POS)
+					if (clientflags & SND_POS)
 						svs.r1q2AttnBytes += 6;
 #endif
 					Com_DPrintf ("Dropping out of range sound %s to %s, distance = %g.\n", sv.configstrings[CS_SOUNDS+soundindex], client->name, distance);
@@ -853,13 +937,13 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 #endif
 
 		MSG_BeginWriting (svc_sound);
-		MSG_WriteByte (flags);
+		MSG_WriteByte (clientflags);
 		MSG_WriteByte (soundindex);
 
-		if (flags & SND_VOLUME)
+		if (clientflags & SND_VOLUME)
 			MSG_WriteByte ((int)(volume*255));
 
-		if (flags & SND_ATTENUATION)
+		if (clientflags & SND_ATTENUATION)
 		{
 			if (attenuation >= 4.0f)
 			{
@@ -871,13 +955,17 @@ void EXPORT SV_StartSound (vec3_t origin, edict_t *entity, int channel,
 			MSG_WriteByte ((int)(attenuation*64));
 		}
 
-		if (flags & SND_OFFSET)
+		if (clientflags & SND_OFFSET)
 			MSG_WriteByte ((int)(timeofs*1000));
+#if KINGPIN
+		else if (clientflags & SND_PITCH)
+			MSG_WriteByte((int)(timeofs * -64));
+#endif
 
-		if (flags & SND_ENT)
+		if (clientflags & SND_ENT)
 			MSG_WriteShort (sendchan);
 
-		if (flags & SND_POS)
+		if (clientflags & SND_POS)
 			MSG_WritePos (origin);
 
 		SV_AddMessage (client, (channel & CHAN_RELIABLE));
@@ -931,6 +1019,12 @@ void SV_WriteReliableMessages (client_t *client, int buffSize)
 		messagelist_t	*message, *last;
 		int				lastmsg = -1; // MH: position of last message
 
+#if KINGPIN
+		byte			comp_buf[MAX_USABLEMSG];
+		sizebuf_t		comp = { 0 }; // MH: compressed packet buffer
+		int				compstart = client->netchan.message.cursize; // MH: start position for compressed packet
+#endif
+
 		client->netchan.message.maxsize = buffSize;
 
 		message = client->msgListStart;
@@ -946,13 +1040,38 @@ void SV_WriteReliableMessages (client_t *client, int buffSize)
 			//its a reliable message
 			if (message->reliable)
 			{
+recheck:
 				//but it wouldn't fit.
 				if (message->cursize + client->netchan.message.cursize > client->netchan.message.maxsize)
 				{
+#if KINGPIN
+					// MH: try compressing for patched clients
+					if (sv_compress->intvalue > 0 && client->compress && message->data[0] != svc_cpacket)
+					{
+						if (!comp.data)
+							SZ_Init(&comp, comp_buf, client->netchan.message.maxsize - compstart);
+						if (client->netchan.message.cursize > compstart + comp.cursize)
+						{
+							if (CompressBuffer(client->netchan.message.data + compstart + comp.cursize, client->netchan.message.cursize - (compstart + comp.cursize), &comp, true))
+							{
+								client->netchan.message.cursize = compstart + comp.cursize; // reserve space for compressed packet
+								lastmsg = -1;
+								goto recheck;
+							}
+						}
+						else if (CompressBuffer(message->data, message->cursize, &comp, true))
+						{
+							client->netchan.message.cursize = compstart + comp.cursize; // reserve space for compressed packet
+							lastmsg = -1;
+							goto donemsg;
+						}
+					}
+#endif
+
 					if (!client->netchan.message.cursize)
 					{
-						Com_Printf ("SV_WriteReliableMessages: Reliable message of type %s (%d bytes) too big for maxsize %d!\n", LOG_SERVER|LOG_WARNING, svc_strings[message->data[0]], message->cursize, client->netchan.message.maxsize);
-						SV_DropClient (client, false);
+						Com_Printf("SV_WriteReliableMessages: Reliable message of type %s (%d bytes) too big for maxsize %d!\n", LOG_SERVER | LOG_WARNING, svc_strings[message->data[0]], message->cursize, client->netchan.message.maxsize);
+						SV_DropClient(client, false);
 						return;
 					}
 					break;
@@ -974,12 +1093,26 @@ void SV_WriteReliableMessages (client_t *client, int buffSize)
 				{
 					lastmsg = client->netchan.message.cursize; // MH: update position of last message
 					SZ_Write (&client->netchan.message, message->data, message->cursize);
+#if KINGPIN
+					// MH: may be a compressed packet from SV_SendClientDatagram at the head of the list
+					if (message->data[0] == svc_cpacket)
+						compstart = client->netchan.message.cursize; // update start position for new compressed packet
+#endif
 				}
-
+donemsg:
 				//and delete from the message list
 				message = SV_DeleteMessage (client, message, last);
 			}
 		}
+
+#if KINGPIN
+		// MH: finalise and write compressed packet
+		if (comp.cursize)
+		{
+			CompressBuffer(0, 0, &comp, true);
+			memcpy(client->netchan.message.data + compstart, comp.data, comp.cursize);
+		}
+#endif
 
 		SV_MSGListIntegrityCheck (client);
 
@@ -1125,7 +1258,7 @@ recheck:
 						{
 							int maxsize = msg.maxsize;
 							msg.maxsize = msg.buffsize;
-							if (CompressBuffer(rmessage->data, rmessage->cursize, &msg))
+							if (CompressBuffer(rmessage->data, rmessage->cursize, &msg, false))
 							{
 								memcpy(rmessage->data, msg.data, msg.cursize);
 								rmessage->cursize = msg.cursize;
@@ -1142,7 +1275,7 @@ recheck:
 						{
 							int maxsize = msg.maxsize;
 							msg.maxsize = msg.buffsize;
-							if (CompressBuffer(client->netchan.reliable_buf, client->netchan.reliable_length, &msg))
+							if (CompressBuffer(client->netchan.reliable_buf, client->netchan.reliable_length, &msg, false))
 							{
 								memcpy(client->netchan.reliable_buf, msg.data, msg.cursize);
 								client->netchan.reliable_length = msg.cursize;
@@ -1166,7 +1299,7 @@ recheck:
 							SZ_Write (&frame, message->data, message->cursize);
 						}
 					}
-					if (CompressBuffer(frame_buf, frame.cursize, &msg))
+					if (CompressBuffer(frame_buf, frame.cursize, &msg, false))
 					{
 						messagelist_t *end = message;
 						message = client->msgListStart;
@@ -1187,7 +1320,7 @@ recheck:
 						goto doneframe;
 					}
 					frame.cursize = framesize;
-					if (CompressBuffer(frame_buf, frame.cursize, &msg))
+					if (CompressBuffer(frame_buf, frame.cursize, &msg, false))
 						goto doneframe;
 				}
 			}
@@ -1506,11 +1639,16 @@ static qboolean SV_RateDrop (client_t *c)
 	return false;
 }
 
-#if !KINGPIN
 static void SV_SetClientEntityEvents (client_t *cl)
 {
 	edict_t	*e;
 	int		i;
+
+#if KINGPIN
+	// MH: don't set events when entities are disabled by the game DLL
+	if ((svs.game_features & GMF_CLIENTNOENTS) && cl->edict->client->noents)
+		return;
+#endif
 
 	for (i = 0; i < ge->num_edicts; i++)
 	{
@@ -1519,11 +1657,11 @@ static void SV_SetClientEntityEvents (client_t *cl)
 		if (!e->inuse)
 			continue;
 
-		if (e->s.event)
-			cl->entity_events[i] = e->s.event;
+		// MH: prioritise teleport events
+		if (cl->entity_state[i].event < e->s.event)
+			cl->entity_state[i].event = e->s.event;
 	}
 }
-#endif
 
 /*
 =======================
@@ -1583,14 +1721,14 @@ void SV_SendClientMessages (void)
 		if (c->state == cs_free)
 			continue;
 
-#if !KINGPIN
 		// client requested / needs lower frame rate, skip this frame
-		if (c->state == cs_spawned && sv.time % (1000 / c->settings[CLSET_FPS]) != 0)
+		if (c->state == cs_spawned && sv.framenum % c->framediv) // MH: use client's framenum divisor
 		{
 			SV_SetClientEntityEvents (c);
 			continue;
 		}
 
+#if !KINGPIN
 		c->last_incoming_sequence = c->netchan.incoming_sequence;
 		c->player_updates_sent = 0;
 #endif
@@ -1615,7 +1753,7 @@ void SV_SendClientMessages (void)
 		{
 #if KINGPIN
 			// MH: begin sending if finished caching/compressing file for download
-			if (c->downloadcache && c->downloadcache->fd == -1 && c->downloadsize != c->downloadcache->compsize)
+			if (c->downloadcache && CheckCachedDownload(c->downloadcache) && c->downloadsize != c->downloadcache->compsize)
 				PushDownload(c, true);
 #endif
 

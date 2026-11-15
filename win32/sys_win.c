@@ -57,8 +57,6 @@ void Sys_AcquireConsoleMutex (void);
 void Sys_ReleaseConsoleMutex (void);
 void Sys_UpdateConsoleBuffer (void);
 
-int SV_CountPlayers (void);
-
 //#define DEMO
 
 #ifdef DEDICATED_ONLY
@@ -136,12 +134,14 @@ SYSTEM IO
 
 int Sys_FileLength (const char *path)
 {
-	WIN32_FILE_ATTRIBUTE_DATA	fileData;
-
-	if (GetFileAttributesEx (path, GetFileExInfoStandard, &fileData))
-		return (int)fileData.nFileSizeLow;
-	else
+	// MH: GetFileAttributesEx doesn't work with symlinks
+	int size;
+	HANDLE h = CreateFile(path, 0, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
 		return -1;
+	size = GetFileSize(h, NULL);
+	CloseHandle(h);
+	return size;
 }
 
 void VID_Restart_f (void);
@@ -528,12 +528,12 @@ void ServerWindowProcCommandExecute (void)
 	if (!ret)
 		return;
 
-	// MH: EDITTEXT control replaced by COMBOBOX with last 10 commands history
+	// MH: EDITTEXT control replaced by COMBOBOX with last 20 commands history
 	i = SendDlgItemMessage (hwnd_Server, IDC_COMMAND, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)buff);
 	if (i != CB_ERR)
 		i = SendDlgItemMessage (hwnd_Server, IDC_COMMAND, CB_DELETESTRING, i, 0);
 	SendDlgItemMessage (hwnd_Server, IDC_COMMAND, CB_INSERTSTRING, 0, (LPARAM)buff);
-	SendDlgItemMessage (hwnd_Server, IDC_COMMAND, CB_DELETESTRING, 10, 0);
+	SendDlgItemMessage (hwnd_Server, IDC_COMMAND, CB_DELETESTRING, 20, 0);
 
 	buff[ret] = '\n';
 	buff[ret+1] = '\0';
@@ -617,49 +617,40 @@ void Sys_UpdateConsoleBuffer (void)
 	}
 	else
 	{
-		int len;
-
-		/*buflen = console_buffer.cursize + 1024;
-		
-		if (consoleBufferPointer + buflen >= sizeof(consoleFullBuffer))
-		{
-			int		moved;
-			char	*p = consoleFullBuffer + buflen;
-			char	*q;
-
-			while (p[0] && p[0] != '\n')
-				p++;
-			p++;
-			q = (consoleFullBuffer + buflen);
-			moved = (buflen + (int)(p - q));
-			memmove (consoleFullBuffer, consoleFullBuffer + moved, consoleBufferPointer - moved);
-			consoleBufferPointer -= moved;
-			consoleFullBuffer[consoleBufferPointer] = '\0';
-		}
-
-		memcpy (consoleFullBuffer+consoleBufferPointer, console_buffer.data, console_buffer.cursize);
-		consoleBufferPointer += (console_buffer.cursize - 1);*/
+		int len, sel[2];
 
 		Sys_AcquireConsoleMutex();
 
-		SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-		SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_REPLACESEL, 0, (LPARAM)console_buffer.data);
+		// MH: get current selection
+		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_GETSEL, (WPARAM)&sel[0], (LPARAM)&sel[1]);
 
-		SZ_Clear (&console_buffer);
+		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+		SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_REPLACESEL, 0, (LPARAM)console_buffer.data);
+
+		SZ_Clear(&console_buffer);
 
 		Sys_ReleaseConsoleMutex();
 
-		while ((len = (int)SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_GETLINECOUNT, 0, 0)) > 1000)
+		len = SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_GETLINECOUNT, 0, 0);
+		if (len > 1000)
 		{
-			int	line_length;
-			line_length = (int)SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_LINELENGTH, 0, 0);
-
-			SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_SETSEL, 0, line_length + 1);
-			SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_REPLACESEL, 0, (LPARAM)"");
+			// MH: get end of lines that need removing, and remove them
+			len = (int)SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_LINEINDEX, len - 1000, 0);
+			SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_SETSEL, 0, len);
+			SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_REPLACESEL, 0, (LPARAM)"");
+			// MH: update selection
+			sel[0] -= len;
+			sel[1] -= len;
 		}
 
-		SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-		SendDlgItemMessage (hwnd_Server, IDC_CONSOLE, WM_VSCROLL, SB_BOTTOM, 0);
+		// MH: scroll to end if there's no selection, else restore the selection
+		if (sel[0] == sel[1] || sel[0] < 0)
+		{
+			SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
+			SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, WM_VSCROLL, SB_BOTTOM, 0);
+		}
+		else
+			SendDlgItemMessage(hwnd_Server, IDC_CONSOLE, EM_SETSEL, sel[0], sel[1]);
 	}
 }
 
@@ -2525,9 +2516,6 @@ WinMain
 ==================
 */
 HINSTANCE	global_hInstance;
-
-//#define FLOAT2INTCAST(f)(*((int *)(&f)))
-//#define FLOAT_GT_ZERO(f) (FLOAT2INTCAST(f) > 0)
 
 #if CONSOLETHREAD
 // MH: separate main loop and console threads to avoid any lengthy blocking (eg. while moving/scrolling the window)

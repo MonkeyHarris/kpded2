@@ -139,6 +139,14 @@ static int MaskBits (uint32 mask)
 	return bits;
 }
 
+// MH: IP and mask to string
+char *IPMaskToString(uint32 ip, uint32 mask)
+{
+	static char s[32];
+	Com_sprintf(s, sizeof(s), mask == 0xffffffff ? "%s" : "%s/%d", NET_inet_ntoa(ip), MaskBits(mask));
+	return s;
+}
+
 static qboolean ValidateIPMask (char *ip, netadr_t *from, int *outmask)
 {
 	char	*s;
@@ -149,7 +157,7 @@ static qboolean ValidateIPMask (char *ip, netadr_t *from, int *outmask)
 	{
 		s[0] = 0;
 		s++;
-		if (!*s)
+		if (!StringIsNumeric(s)) // MH: check for a number
 		{
 			Com_Printf ("Invalid IP mask.\n", LOG_GENERAL);
 			return false;
@@ -174,6 +182,9 @@ static qboolean ValidateIPMask (char *ip, netadr_t *from, int *outmask)
 
 	*outmask = mask;
 
+	// MH: apply mask
+	*(uint32 *)from->ip &= NET_htonl(CalcMask(mask));
+
 	return true;
 }
 
@@ -183,7 +194,7 @@ static void DumpNetBlockList (netblock_t *list)
 	{
 		list = list->next;
 
-		Com_Printf ("%s/%d\n", LOG_GENERAL, NET_inet_ntoa (list->ip), MaskBits (NET_ntohl (list->mask)));
+		Com_Printf ("%s\n", LOG_GENERAL, IPMaskToString(list->ip, list->mask));
 	}
 }
 
@@ -953,40 +964,6 @@ void EXPORT SV_SaveNewLevel(void)
 }
 #endif
 
-/*static qboolean RemoveCvarBan (int index)
-{
-	cvarban_t *temp, *last;
-	int i;
-
-	i = index;
-
-	last = temp = &cvarbans;
-	while (temp->next)
-	{
-		last = temp;
-		temp = temp->next;
-		i--;
-		if (i == 0)
-			break;
-		else if (i < 0)
-			return false;
-	}
-
-	// if list ended before we could get to index
-	if (i > 0)
-		return false;
-
-	// just copy the next over, don't care if it's null
-	last->next = temp->next;
-
-	Z_Free (temp->cvarname);
-	Z_Free (temp->matchvalue);
-	Z_Free (temp->message);
-	Z_Free (temp);
-
-	return true;
-}*/
-
 static void SV_CheckCvarBans_f (void)
 {
 	varban_t *bans = &cvarbans;
@@ -1313,82 +1290,48 @@ static void SV_AddUserinfoBan_f (void)
 
 //===============================================================
 
-static void SV_Listholes_f (void)
+static void SV_ListHoles_f (void)
 {
-	int index = 0;
 	blackhole_t *hole = &blackholes;
 
-	Com_Printf ("Current blackhole listing:\n", LOG_GENERAL);
+	Com_Printf ("Current blackholes:\n", LOG_GENERAL);
 
 	while (hole->next)
 	{
 		hole = hole->next;
-		// MH: indicate a message with quotes
-		if (hole->method == BLACKHOLE_MESSAGE)
-			Com_Printf ("%d: %s/%d (\"%s\")\n", LOG_GENERAL, ++index, NET_inet_ntoa (hole->ip), MaskBits (hole->mask), hole->reason);
-		else
-			Com_Printf (hole->reason[0] ? "%d: %s/%d (%s)\n" :  "%d: %s/%d\n", LOG_GENERAL, ++index, NET_inet_ntoa (hole->ip), MaskBits (hole->mask), hole->reason);
+		Com_Printf(hole->method == BLACKHOLE_SILENT && hole->reason[0] ? "%s (%s)\n" : "%s\n", LOG_GENERAL,
+			IPMaskToString(hole->ip, hole->mask), hole->reason);
 	}
 }
 
-qboolean UnBlackhole (int index);
-static void SV_Delhole_f (void)
-{
-	int			x;
-	netadr_t	adr;
+static int ValidateAndRemoveFromNetBlockList(char *ip, netblock_t *list);
+static void ClearNetBlockList(netblock_t *list);
 
-	// MH: added option to remove all blackholes
+static void SV_DelHole_f (void)
+{
+	int	ret;
+
+	// MH: added option to remove all blackholes, removed index option
 
 	if (Cmd_Argc() < 2)
 	{
 		Com_Printf ("Purpose: Remove a (or all) blackhole from the list.\n"
-					"Syntax : delhole <index|ip|all>\n"
-					"Example: delhole 1\n", LOG_GENERAL);
+					"Syntax : delhole <ip-address/mask|all>\n"
+					"Example: delhole 192.168.0.1\n", LOG_GENERAL);
 		return;
 	}
 
 	if (!strcmp(Cmd_Argv(1), "all"))
 	{
-		while (UnBlackhole(1)) ;
-		Com_Printf ("All blackholes removed.\n", LOG_GENERAL);
+		ClearNetBlockList((netblock_t*)&blackholes);
+		Com_Printf("All blackholes removed.\n", LOG_GENERAL);
 		return;
 	}
-	else if (NET_StringToAdr (Cmd_Argv(1), &adr))
-	{
-		blackhole_t *temp;
 
-		temp = &blackholes;
-		x = 1;
-
-		while (temp->next)
-		{
-			temp = temp->next;
-
-			if (*(uint32 *)adr.ip == temp->ip)
-				goto remove;
-
-			x++;
-		}
-		Com_Printf ("IP address %s not found in blackholes.\n", LOG_GENERAL, Cmd_Argv(1));
-		return;
-	}
-	else
-	{
-		x = atoi(Cmd_Argv(1));
-	
-		if (x <= 0)
-		{
-			Com_Printf ("Invalid index %d\n", LOG_GENERAL, x);
-			return;
-		}
-	}
-
-remove:
-
-	if (UnBlackhole (x))
-		Com_Printf ("Blackhole %d removed.\n", LOG_GENERAL, x);
-	else
-		Com_Printf ("Error removing blackhole %d.\n", LOG_GENERAL, x);
+	// MH: use netblock removal function
+	ret = ValidateAndRemoveFromNetBlockList(Cmd_Argv(1), (netblock_t*)&blackholes);
+	if (ret >= 0 && sv.state)
+		Com_Printf(ret ? "blackhole removed.\n" : "blackhole not found.\n", LOG_GENERAL);
 }
 
 static const char *cmdbanmethodnames[] =
@@ -1596,7 +1539,7 @@ static void SV_ListServerAliases_f (void)
 	}
 }
 
-static void SV_Addhole_f (void)
+static void SV_AddHole_f (void)
 {
 	netadr_t	adr;
 	int			method;
@@ -1656,51 +1599,46 @@ static qboolean ValidateAndAddToNetBlockList (char *ip, netblock_t *list, int ta
 	return true;
 }
 
-static qboolean ValidateAndRemoveFromNetBlockList (char *ip, netblock_t *list)
+static int ValidateAndRemoveFromNetBlockList (char *ip, netblock_t *list)
 {
 	int			mask;
 	netadr_t	from;
-	netblock_t	*n, *last;
+	netblock_t	*n;
 	uint32		network_ip, network_mask;
 
-	if (!ValidateIPMask (ip, &from, &mask))
+	if (!ValidateIPMask(ip, &from, &mask))
 		return -1;
 
 	network_ip = *(uint32 *)from.ip;
-	network_mask = NET_htonl (CalcMask (mask));
+	network_mask = NET_htonl(CalcMask(mask));
 
-	n = last = list;
-
-	while (n->next)
+	while (list->next)
 	{
-		n = n->next;
-
+		n = list->next;
 		if (n->ip == network_ip && n->mask == network_mask)
 		{
-			last->next = n->next;
+			list->next = n->next;
 			Z_Free (n);
-			return 0;
+			return 1;
 		}
 
-		last = n; // MH: fix (was missing)
+		list = n;
 	}
 
-	return -2;
+	return 0;
 }
 
 // MH: remove all entries from netblock list
 static void ClearNetBlockList (netblock_t *list)
 {
-	netblock_t	*n, *next;
+	netblock_t	*n;
 
-	next = list->next;
-	while (next)
+	while (list->next)
 	{
-		n = next;
-		next = next->next;
-		Z_Free (n);
+		n = list->next;
+		list->next = n->next;
+		Z_Free(n);
 	}
-	list->next = NULL;
 }
 
 static void SV_AddWhiteHole_f (void)
@@ -1716,7 +1654,7 @@ static void SV_AddWhiteHole_f (void)
 	if (ValidateAndAddToNetBlockList (Cmd_Argv(1), &blackhole_exceptions, TAGMALLOC_BLACKHOLE))
 	{
 		if (sv.state)
-			Com_Printf ("Blackhole exception added.\n", LOG_GENERAL);
+			Com_Printf ("%s added to whiteholes.\n", LOG_GENERAL, Cmd_Argv(1));
 	}
 }
 
@@ -1737,25 +1675,19 @@ static void SV_DelWhiteHole_f (void)
 	if (!strcmp(Cmd_Argv(1), "all"))
 	{
 		ClearNetBlockList(&blackhole_exceptions);
-
 		if (sv.state)
-			Com_Printf ("All blackhole exceptions removed.\n", LOG_GENERAL);
+			Com_Printf("All whiteholes removed.\n", LOG_GENERAL);
 		return;
 	}
 
 	ret = ValidateAndRemoveFromNetBlockList (Cmd_Argv(1), &blackhole_exceptions);
-
-	if (sv.state)
-	{
-		if (!ret)
-			Com_Printf ("Blackhole exception removed.\n", LOG_GENERAL);
-		else if (ret == -2)
-			Com_Printf ("Entry not found.\n", LOG_GENERAL);
-	}
+	if (ret >= 0 && sv.state)
+		Com_Printf (ret ? "whitehole removed.\n" : "whitehole not found.\n", LOG_GENERAL);
 }
 
 static void SV_ListWhiteHoles_f (void)
 {
+	Com_Printf ("Current whiteholes:\n", LOG_GENERAL); // MH: header
 	DumpNetBlockList (&blackhole_exceptions);
 }
 
@@ -1776,7 +1708,6 @@ static void SV_Kick_f (void)
 
 	if (Cmd_Argc() != 2)
 	{
-		//Com_Printf ("Usage: kick <userid>\n");
 		Com_Printf ("Purpose: Kick a given id or player name from the server.\n"
 					"Syntax : kick <userid>\n"
 					"Example: kick 3\n", LOG_GENERAL);
@@ -1821,9 +1752,11 @@ static void SV_Kickban_f (void)
 
 	//r1: ignore kick message on connecting players (and those with no name)
 	if (sv_client->state == cs_spawned && sv_client->name[0])
-		SV_BroadcastPrintf (PRINT_HIGH, "%s was kicked, and banned from returning\n", sv_client->name);
-	// print directly, because the dropped client won't get the
-	// SV_BroadcastPrintf message
+	{
+		sv_client->messagelevel += 100; // MH: don't send this to the target - they get their own message below
+		SV_BroadcastPrintf(PRINT_HIGH, "%s was kicked, and banned from returning\n", sv_client->name);
+		sv_client->messagelevel -= 100; // MH: reset
+	}
 	SV_ClientPrintf (sv_client, PRINT_HIGH, "You were kicked from the game\n");
 	Com_Printf ("Dropping %s, console kick issued.\n", LOG_GENERAL|LOG_DROP, sv_client->name);
 	SV_DropClient (sv_client, true);
@@ -1923,7 +1856,7 @@ static void SV_AddStuffCmd_f (void)
 
 		{ // MH: ignore duplicates
 			char *p = strstr(dst, s);
-			if (p && p[strlen(s)] == '\n')
+			if (p && (p == dst || p[-1] == '\n') && p[strlen(s)] == '\n')
 				return;
 		}
 
@@ -2013,10 +1946,6 @@ static void SV_DelStuffCmd_f (void)
 	{
 		if (i == index)
 		{
-			char	*s;
-
-			s = strchr (p, '\n');
-			s++;
 			dst++;
 
 			length = (int)strlen(dst);
@@ -2202,16 +2131,14 @@ static void SV_SetClientFiles_f (void)
 	}
 
 	cf = &clientfiles;
-
 	for (i=1; i<Cmd_Argc(); i++)
 	{
 		//FIXME: make better tag
 		cf->next = Z_TagMalloc (sizeof(linkednamelist_t), TAGMALLOC_NOT_TAGGED);
-
 		cf = cf->next;
 		cf->name = CopyString (StripQuotes(Cmd_Argv(i)), TAGMALLOC_NOT_TAGGED);
-		cf->next = NULL;
 	}
+	cf->next = NULL;
 }
 #endif
 
@@ -2254,14 +2181,15 @@ loop:
 		Com_Printf (" # name            download                              position done c\n", LOG_GENERAL);
 		Com_Printf ("-- --------------- ------------------------------------- -------- ---- -\n", LOG_GENERAL);
 	}
+	// MH: more connection info
 	else if (statusMethod == 3)
 	{
 #if KINGPIN
-		Com_Printf (" # name            idle qual packetloss\n", LOG_GENERAL);
-		Com_Printf ("-- --------------- ---- ---- ----------\n", LOG_GENERAL);
+		Com_Printf (" # name            idle packets packetloss qual\n", LOG_GENERAL);
+		Com_Printf ("-- --------------- ---- ------- ---------- ----\n", LOG_GENERAL);
 #else
-		Com_Printf (" # name            msglen idle qual packetloss\n", LOG_GENERAL);
-		Com_Printf ("-- --------------- ------ ---- ---- ----------\n", LOG_GENERAL);
+		Com_Printf (" # name            msglen idle packets packetloss qual\n", LOG_GENERAL);
+		Com_Printf ("-- --------------- ------ ---- ------- ---------- ----\n", LOG_GENERAL);
 #endif
 	}
 	// MH: client demo recordings
@@ -2275,12 +2203,12 @@ loop:
 		Com_Printf ("map : %s\n", LOG_GENERAL, sv.name);
 #if KINGPIN
 		// MH: moved "name" to 2nd column to match other status methods
-		Com_Printf (" # name            score ping lastmsg ip address            rate/pps ver\n", LOG_GENERAL);
-		Com_Printf ("-- --------------- ----- ---- ------- --------------------- -------- ----\n", LOG_GENERAL);
+		Com_Printf (" # name            score ping lastmsg ip address            rate ver\n", LOG_GENERAL);
+		Com_Printf ("-- --------------- ----- ---- ------- --------------------- ---- ----\n", LOG_GENERAL);
 #else
 		// wallfly needs original column order
-		Com_Printf ("num score ping name            lastmsg ip address            rate/pps ver\n", LOG_GENERAL);
-		Com_Printf ("--- ----- ---- --------------- ------- --------------------- -------- ---\n", LOG_GENERAL);
+		Com_Printf ("num score ping name            lastmsg ip address            rate ver\n", LOG_GENERAL);
+		Com_Printf ("--- ----- ---- --------------- ------- --------------------- ---- ---\n", LOG_GENERAL);
 #endif
 		//ideally want to keep this < 80 chars to avoid wrapping.
 /*
@@ -2313,22 +2241,24 @@ loop:
 					Com_Printf ("%2i %-15s %-37s %8d %3d%% %s\n", LOG_GENERAL, i, cl->name, cl->downloadFileName, cl->downloadcount, (int)(((float)cl->downloadcount / (float)cl->downloadsize)*100), cl->downloadCompressed ? "x" : "");
 #endif
 				continue;
+			// MH: more connection info
 			case 3:
 				{
-					char buf[16];
-					Com_sprintf(buf, sizeof(buf), "%.1f/%.1f", cl->netchan.out_total ? ((float)cl->netchan.out_dropped / (float)cl->netchan.out_total) * 100 : 0.0f,
-						cl->netchan.in_total ? ((float)cl->netchan.in_dropped / (float)cl->netchan.in_total) * 100 : 0.0f);
+					char buf[16], buf2[16];
+					Com_sprintf(buf, sizeof(buf), "%d/%d", cl->fps, cl->settings[CLSET_FPS]);
+					Com_sprintf(buf2, sizeof(buf2), "%.1f/%.1f", cl->netchan.in_total ? ((float)cl->netchan.in_dropped / (float)cl->netchan.in_total) * 100 : 0.0f,
+						cl->netchan.out_total ? ((float)cl->netchan.out_dropped / (float)cl->netchan.out_total) * 100 : 0.0f);
 #if KINGPIN
-					Com_Printf ("%2i %-15s %4d %4d %10s\n", LOG_GENERAL, i, cl->name, cl->idletime / 10, 100 - (int)cl->quality, buf);
+					Com_Printf ("%2i %-15s %4d %7s %10s %4d\n", LOG_GENERAL, i, cl->name, cl->idletime / sv_fps->intvalue, buf, buf2, 100 - (int)cl->quality);
 #else
-					Com_Printf ("%2i %-15s %6d %4d %4d %10s\n", LOG_GENERAL, i, cl->name, cl->netchan.message.buffsize, cl->idletime / 10, 100 - (int)cl->quality, buf);
+					Com_Printf ("%2i %-15s %6d %4d %7s %10s %4d\n", LOG_GENERAL, i, cl->name, cl->netchan.message.buffsize, cl->idletime / sv_fps->intvalue, buf, buf2, 100 - (int)cl->quality);
 #endif
 				}
 				continue;
 			// MH: client demo recordings
 			case 4:
 				if (cl->demofile)
-					Com_Printf ("%2i %-15s %-27s %8d\n", LOG_GENERAL, i, cl->name, cl->demoname, ftell(cl->demofile));
+					Com_Printf ("%2i %-15s %-27s %8d\n", LOG_GENERAL, i, cl->name, cl->demoname, (int)ftell(cl->demofile));
 				continue;
 			default:
 				break;
@@ -2376,17 +2306,14 @@ loop:
 		{
 			float rateval = (float)cl->rate/1000.0f;
 			if (rateval < 10)
-				Com_Printf ("%.1fK/", LOG_GENERAL, rateval);
+				Com_Printf ("%.1fK", LOG_GENERAL, rateval);
 			else
-				Com_Printf ("%.0fK /", LOG_GENERAL, rateval);
+				Com_Printf ("%3.0fK", LOG_GENERAL, rateval);
 		}
 #if KINGPIN
-		if (cl->patched)
-			Com_Printf ("%3i %.2fp%i\n", LOG_GENERAL, cl->fps, cl->protocol_version/100.0, cl->patched);
-		else
-			Com_Printf ("%3i %.2f\n", LOG_GENERAL, cl->fps, cl->protocol_version/100.0);
+		Com_Printf (cl->patched ? " %.2fp%i\n" : " %.2f\n", LOG_GENERAL, cl->protocol_version / 100.0, cl->patched);
 #else
-		Com_Printf ("%3i %3i\n", LOG_GENERAL, cl->fps, cl->protocol);
+		Com_Printf (" %3i\n", LOG_GENERAL, cl->protocol);
 #endif
 	}
 	Com_Printf ("\n", LOG_GENERAL);
@@ -2618,19 +2545,17 @@ static void SV_DumpUser_f (void)
 
 	Com_Printf ("\nmisc\n", LOG_GENERAL);
 	Com_Printf ("----\n", LOG_GENERAL);
+	Com_Printf ("version  %s\n", LOG_GENERAL, sv_client->versionString);
 #if KINGPIN
 	if (sv_client->patched)
-		Com_Printf ("version  %.2fp%i\n", LOG_GENERAL, sv_client->protocol_version/100.0, sv_client->patched);
-	else
-		Com_Printf ("version  %.2f\n", LOG_GENERAL, sv_client->protocol_version/100.0);
-	Com_Printf ("cursing  %s\n", LOG_GENERAL, sv_client->nocurse ? "off" : "on");
-#else
-	Com_Printf ("version  %s\n", LOG_GENERAL, sv_client->versionString);
-	Com_Printf ("protocol %d\n", LOG_GENERAL, sv_client->protocol);
+		Com_Printf("patch    %d\n", LOG_GENERAL, sv_client->patched);
 #endif
-	Com_Printf ("ofCount  %.2f\n", LOG_GENERAL, sv_client->commandMsecOverflowCount);
+	Com_Printf ("protocol %d\n", LOG_GENERAL, sv_client->protocol);
 	Com_Printf ("ping     %d\n", LOG_GENERAL, sv_client->ping);
 	Com_Printf ("fps      %d\n", LOG_GENERAL, sv_client->fps);
+#if KINGPIN
+	Com_Printf("cursing  %s\n", LOG_GENERAL, sv_client->nocurse ? "off" : "on");
+#endif
 }
 
 
@@ -2895,6 +2820,20 @@ void SV_WriteClientDemoServerData (client_t *cl)
 	}
 #endif
 	MSG_EndWriting (&buf);
+
+#if KINGPIN
+	// MH: store non-standard FPS value
+	if (cl->settings[CLSET_FPS] != 10 && !ftell(cl->demofile))
+	{
+		MSG_BeginWriting(svc_print);
+		MSG_WriteByte(0);
+		MSG_WriteString(va("%d FPS recording\n", cl->settings[CLSET_FPS]));
+		MSG_EndWriting(&buf);
+		MSG_BeginWriting(svc_stufftext);
+		MSG_WriteString(va("\177p upd %d 1\n", cl->settings[CLSET_FPS]));
+		MSG_EndWriting(&buf);
+	}
+#endif
 
 	// configstrings
 	for (i=0 ; i<MAX_CONFIGSTRINGS ; i++)
@@ -3193,9 +3132,9 @@ void SV_InitOperatorCommands (void)
 
 	Cmd_AddCommand ("killserver", SV_KillServer_f);
 
-	Cmd_AddCommand ("addhole", SV_Addhole_f);
-	Cmd_AddCommand ("delhole", SV_Delhole_f);
-	Cmd_AddCommand ("listholes", SV_Listholes_f);
+	Cmd_AddCommand ("addhole", SV_AddHole_f);
+	Cmd_AddCommand ("delhole", SV_DelHole_f);
+	Cmd_AddCommand ("listholes", SV_ListHoles_f);
 
 	Cmd_AddCommand ("addcommandban", SV_AddCommandBan_f);
 	Cmd_AddCommand ("delcommandban", SV_DelCommandBan_f);

@@ -28,31 +28,34 @@ game_export_t	*ge;
 #define	TAG_LEVEL	766		// clear when loading a new level
 #define	MAX_OBJECT_BOUNDS	2048
 
-typedef struct
+typedef struct mdx_head_s
 {
-	int magic;
-	int version;
-	int skinWidth;
-	int skinHeight;
-	int frameSize;
-	int numSkins;
-	int numVertices;
-	int numTriangles;
-	int numGlCommands;
-	int numFrames;
-	int numSfxDefines;
-	int numSfxEntries;
-	int numSubObjects;
-	int offsetSkins;
-	int offsetTriangles;
-	int offsetFrames;
-	int offsetGlCommands;
-	int offsetVertexInfo;
-	int offsetSfxDefines;
-	int offsetSfxEntries;
-	int offsetBBoxFrames;
-	int offsetDummyEnd;
-	int offsetEnd;
+	int			ident;
+	int			version;
+
+	int			skinwidth;
+	int			skinheight;
+	int			framesize;
+
+	int			num_skins;
+	int			num_verts;
+	int			num_tris;
+	int			num_glcmds;
+	int			num_frames;
+	int			num_sfxdefs;
+	int			num_sfxents;
+	int			num_subobj;
+
+	int			ofs_skins;
+	int			ofs_tris;
+	int			ofs_frames;
+	int			ofs_glcmds;
+	int			ofs_vertinfo;
+	int			ofs_sfxdefs;
+	int			ofs_sfxents;
+	int			ofs_bboxs;
+	int			ofs_dummyend;
+	int			ofs_end;
 } mdx_head_t;
 
 static int objectc = 0;
@@ -94,26 +97,26 @@ void EXPORT MDX_GetObjectBounds(const char *mdx_filename, model_part_t *model_pa
 			mdx_head_t head;
 			for (j=0; j<sizeof(head)/4; j++)
 				((uint32*)&head)[j] = LittleLong(((int32*)data)[j]);
-			if (head.magic != 0x58504449 || head.numSubObjects > MAX_MODELPART_OBJECTS || head.offsetBBoxFrames + head.numSubObjects * head.numFrames * 24 > size)
+			if (head.ident != 0x58504449 || head.num_subobj < 0 || head.num_subobj > MAX_MODELPART_OBJECTS || head.ofs_bboxs + head.num_subobj * head.num_frames * 24 > size)
 			{
 				FS_FreeFile(data);
 				Com_Printf ("ERROR: MDX_GetObjectBounds: Invalid MDX file \"%s\"\n", LOG_SERVER|LOG_ERROR, mdx_filename);
 				return;
 			}
-			if (*NumObjectBounds + head.numSubObjects >= MAX_OBJECT_BOUNDS)
+			if (*NumObjectBounds + head.num_subobj >= MAX_OBJECT_BOUNDS)
 			{
 				FS_FreeFile(data);
 				Com_Printf ("ERROR: MDX_GetObjectBounds: Out of ObjectBounds items\n", LOG_SERVER|LOG_ERROR);
 				return;
 			}
-			objectbounds_filename[i] = strcpy(Z_TagMallocGame(strlen(mdx_filename)+1, TAG_LEVEL), mdx_filename);
+			objectbounds_filename[i] = strcpy((char*)Z_TagMallocGame(strlen(mdx_filename) + 1, TAG_LEVEL), mdx_filename);
 			memset(object_bounds[i], 0, sizeof(object_bounds[i]));
 			{
-				void *d = Z_TagMallocGame(head.numSubObjects*head.numFrames*24, TAG_LEVEL);
-				memcpy(d, ((char*)data)+head.offsetBBoxFrames, head.numSubObjects*head.numFrames*24);
-				for (j=0; j<head.numSubObjects; j++)
+				void *d = Z_TagMallocGame(head.num_subobj * head.num_frames * 24, TAG_LEVEL);
+				memcpy(d, (char*)data + head.ofs_bboxs, head.num_subobj * head.num_frames * 24);
+				for (j=0; j<head.num_subobj; j++)
 				{
-					ObjectBoundsPointer[*NumObjectBounds] = ((char*)d)+j*head.numFrames*24;
+					ObjectBoundsPointer[*NumObjectBounds] = (char*)d + j * head.num_frames * 24;
 					object_bounds[i][j] = ++(*NumObjectBounds);
 				}
 			}
@@ -297,7 +300,11 @@ void EXPORT PF_cprintf (edict_t *ent, int level, const char *fmt, ...)
 	}
 	else
 	{
+#if KINGPIN
+		if ((level & 3) == PRINT_CHAT)
+#else
 		if (level == PRINT_CHAT)
+#endif
 			Com_Printf ("%s", LOG_GAME|LOG_CHAT, msg);
 		else
 			Com_Printf ("%s", LOG_GAME, msg);
@@ -427,7 +434,7 @@ void EXPORT PF_setmodel (edict_t *ent, const char *name)
 
 }
 
-__inline char *SV_FixPlayerSkin (char *val, char *player_name)
+char *SV_FixPlayerSkin (char *val, char *player_name)
 {
 	static char	fixed_skin[MAX_QPATH];
 
@@ -525,6 +532,13 @@ void EXPORT PF_Configstring (int index, char *val)
 			goto fixed;
 		}
 
+		// MH: check the length here so the name gets cropped instead of the skin (if needed)
+		if (strlen(val) >= sizeof(sv.configstrings[index]))
+		{
+			val = SV_FixPlayerSkin(val, pname);
+			goto fixed;
+		}
+
 		length = strlen (model_name);
 		for (i = 0; i < length; i++)
 		{
@@ -538,30 +552,35 @@ void EXPORT PF_Configstring (int index, char *val)
 
 		length = strlen (skin_name);
 #if KINGPIN
-		if (length < 11)
+		if (length < 12 || skin_name[3] != ' ' || skin_name[7] != ' ' || skin_name[11] != ' ')
 		{
-			Com_DPrintf ("PF_Configstring: Invalid playerskin '%s'\n", val);
 			val = SV_FixPlayerSkin (val, player_name);
+			goto fixed;
 		}
-		else
 #endif
 		for (i = 0; i < length; i++)
 		{
 #if KINGPIN
-			if (i==3 || i==7 || i==11)
+			if (i == 3 || i == 7 || i == 11)
+				continue;
+			if (!isalnum(skin_name[i]))
 			{
-				if (skin_name[i] == ' ')
-					continue;
-				goto bad;
+				// MH: just replace the bad character
+				if (val != safestring)
+				{
+					Com_DPrintf("PF_Configstring: Illegal character '%c' in playerskin '%s'\n", skin_name[i], val);
+					val = strcpy(safestring, val);
+				}
+				val[skin_name - pname + i] = '0';
 			}
-#endif
+#else
 			if (!isvalidchar(skin_name[i]))
 			{
-bad:
 				Com_DPrintf ("PF_Configstring: Illegal character '%c' in playerskin '%s'\n", skin_name[i], val);
 				val = SV_FixPlayerSkin (val, player_name);
 				break;
 			}
+#endif
 		}
 	}
 
@@ -1158,7 +1177,7 @@ void SV_InitGameProgs (void)
 	if (g_features->intvalue)
 	{
 		svs.game_features = g_features->intvalue;
-		Com_Printf ("Extended game features enabled:%s%s%s%s%s\n", LOG_SERVER,
+		Com_Printf ("Extended game features enabled:%s%s%s%s%s%s\n", LOG_SERVER,
 #if KINGPIN
 			svs.game_features & GMF_CLIENTPOV ? " GMF_CLIENTPOV" : "", 
 #else
@@ -1172,10 +1191,29 @@ void SV_InitGameProgs (void)
 			svs.game_features & GMF_PROPERINUSE ? " GMF_PROPERINUSE" : "", 
 			svs.game_features & GMF_MVDSPEC ? " GMF_MVDSPEC" : "",
 #endif
-			svs.game_features & GMF_WANT_COUNTRY ? " GMF_WANT_COUNTRY" : "");
+			svs.game_features & GMF_WANT_COUNTRY ? " GMF_WANT_COUNTRY" : "",
+			svs.game_features & GMF_VARIABLE_FPS ? " GMF_VARIABLE_FPS" : "");
 	}
 	else
 		svs.game_features = 0;
+
+	// MH: disable variable FPS if not supported by game
+	if (!(svs.game_features & GMF_VARIABLE_FPS) && sv_fps->intvalue != 10)
+	{
+		Com_Printf("Variable FPS unsupported by game, resetting sv_fps to 10\n", LOG_SERVER | LOG_WARNING);
+		Cvar_Set("sv_fps", "10");
+	}
+
+	// MH: disable built-in antilag if game has its own enabled
+	if (sv_antilag->intvalue)
+	{
+		cvar_t *antilag = Cvar_Get("antilag", NULL, 0);
+		if (antilag && antilag->value)
+		{
+			Com_Printf("Game has its own antilag (antilag=%g), setting sv_antilag to 0\n", LOG_SERVER | LOG_WARNING, antilag->value);
+			Cvar_Set("sv_antilag", "0");
+		}
+	}
 
 #if !KINGPIN
 	memset (&svs.entities, 0, sizeof(svs.entities));

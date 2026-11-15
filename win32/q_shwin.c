@@ -302,6 +302,12 @@ char *Sys_FindFirst (char *path, uint32 musthave, uint32 canthave )
 	if (findhandle != INVALID_HANDLE_VALUE)
 		Sys_Error ("Sys_BeginFind without close");
 
+	if (strlen(path) >= sizeof(findbase))
+	{
+		Com_Printf("Sys_FindFirst: path too long, not searched: %s\n", LOG_WARNING, path);
+		return NULL;
+	}
+
 	COM_FilePath (path, findbase);
 	findhandle = FindFirstFile (path, &findinfo);
 

@@ -487,7 +487,7 @@ void Cmd_Exec_f (void)
 	if (len > COMMAND_BUFFER_SIZE - 2)
 	{
 		Com_Printf ("WARNING: %s exceeds maximum config file length\n", LOG_GENERAL, Cmd_Argv(1));
-		len = COMMAND_BUFFER_SIZE - 2;
+		return;
 	}
 
 	len = FS_LoadFile (path, (void **)&f);
@@ -1006,7 +1006,7 @@ char *Cmd_MacroExpandString (char *text)
 		if (extra)
 			k = (int)strlen(extra);
 
-		len += j + k;
+		len = i + j + k + strlen(start); // MH: expanded string length
 
 		if (len >= (MAX_STRING_CHARS-1))
 		{

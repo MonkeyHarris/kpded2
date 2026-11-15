@@ -859,7 +859,9 @@ int EXPORT FS_FOpenFile (const char *filename, FILE **file, handlestyle_t openHa
 		
 	}
 	
-	Com_DPrintf ("FindFile: can't find %s\n", filename);
+	// MH: don't bother log failed file existence/length checks
+	if (openHandle != HANDLE_NONE)
+		Com_DPrintf ("FindFile: can't find %s\n", filename);
 
 	if (fs_cache->intvalue & 2)
 	{
@@ -977,7 +979,8 @@ int EXPORT FS_LoadFile (const char *path, void /*@out@*/ /*@null@*/**buffer)
 
 	if (!len)
 	{
-		fclose (h);
+		if (closeHandle)
+			fclose (h);
 		Com_Printf ("WARNING: 0 byte file: %s\n", LOG_GENERAL|LOG_WARNING, path);
 		*buffer = CopyString ("", TAGMALLOC_FSLOADFILE);
 		return 0;

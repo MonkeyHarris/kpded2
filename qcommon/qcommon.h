@@ -26,12 +26,12 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define NPROFILE 1
 #endif
 
+#include "../build.h"
+
 #ifdef NDEBUG
-	#include "../build.h"
 	#define	VERSION		KPBUILD
 #else
-	#define BUILD "DEBUG BUILD"
-	#define	VERSION		BUILD
+	#define	VERSION		KPBUILD " DEBUG"
 #endif
 
 #include "../game/q_shared.h"
@@ -427,10 +427,12 @@ enum svc_ops_e
 
 typedef enum
 {
+#if !KINGPIN
 	CLSET_NOGUN,
 	CLSET_NOBLEND,
 	CLSET_RECORDING,
 	CLSET_PLAYERUPDATE_REQUESTS,
+#endif
 	CLSET_FPS,
 	CLSET_MAX
 } clientsetting_t;
@@ -522,6 +524,9 @@ enum clc_ops_e
 #define	SND_POS			(1<<2)		// three coordinates
 #define	SND_ENT			(1<<3)		// a short 0-2: channel, 3-12: entity
 #define	SND_OFFSET		(1<<4)		// a byte, msec offset from frame start
+#if KINGPIN
+#define	SND_PITCH		(1<<5)		// a byte
+#endif
 
 #define DEFAULT_SOUND_PACKET_VOLUME	1.0f
 #define DEFAULT_SOUND_PACKET_ATTENUATION 1.0f
@@ -1177,7 +1182,7 @@ enum tagmalloc_tags_e
 	TAGMALLOC_LINK,
 	TAGMALLOC_CLIENTS,
 	TAGMALLOC_CL_ENTS,
-	TAGMALLOC_CL_BASELINES,
+	//TAGMALLOC_CL_BASELINES,
 	TAGMALLOC_CL_MESSAGES,
 	TAGMALLOC_CL_PARTICLES,
 
@@ -1318,6 +1323,7 @@ void SCR_BeginLoadingPlaque (void);
 void SV_Init (void);
 void SV_Shutdown (char *finalmsg, qboolean reconnect, qboolean crashing);
 void SV_Frame (int msec);
+int SV_CountPlayers (void);
 
 #define _QCOMMON_H
 #endif

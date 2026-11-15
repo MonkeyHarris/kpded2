@@ -1043,7 +1043,7 @@ int CM_PointLeafnum_r (const vec3_t p, int num)
 			d = p[plane->type] - plane->dist;
 		else
 			d = DotProduct (plane->normal, p) - plane->dist;
-		if (FLOAT_LT_ZERO(d))
+		if (d < 0)
 			num = node->children[1];
 		else
 			num = node->children[0];
@@ -1273,17 +1273,17 @@ void CM_ClipBoxToBrush (vec3_t mins, vec3_t maxs, vec3_t p1, vec3_t p2,
 		d1 = DotProduct (p1, plane->normal) - dist;
 		d2 = DotProduct (p2, plane->normal) - dist;
 
-		if (FLOAT_GT_ZERO(d2))
+		if (d2 > 0)
 			getout = true;	// endpoint is not in solid
 
-		if (FLOAT_GT_ZERO(d1))
+		if (d1 > 0)
 			startout = true;
 
 		// if completely in front of face, no intersection
-		if (FLOAT_GT_ZERO(d1) && d2 >= d1)
+		if (d1 > 0 && d2 >= d1)
 			return;
 
-		if (FLOAT_LE_ZERO (d1) && FLOAT_LE_ZERO(d2))
+		if (d1 <= 0 && d2 <= 0)
 			continue;
 
 		// crosses face
@@ -1316,7 +1316,7 @@ void CM_ClipBoxToBrush (vec3_t mins, vec3_t maxs, vec3_t p1, vec3_t p2,
 	{
 		if (enterfrac > -1 && enterfrac < trace->fraction)
 		{
-			if (FLOAT_LT_ZERO(enterfrac))
+			if (enterfrac < 0)
 				enterfrac = 0;
 			
 			if (!leadside)
@@ -1553,9 +1553,8 @@ return;
 	}
 
 	// move up to the node
-	if (FLOAT_LT_ZERO(frac))
+	if (frac < 0)
 		frac = 0;
-
 	if (frac > 1)
 		frac = 1;
 		
@@ -1569,9 +1568,8 @@ return;
 
 
 	// go past the node
-	if (FLOAT_LT_ZERO(frac2))
+	if (frac2 < 0)
 		frac2 = 0;
-
 	if (frac2 > 1)
 		frac2 = 1;
 		
@@ -1624,10 +1622,10 @@ trace_t		CM_BoxTrace (vec3_t start, vec3_t end,
 		return trace_trace;
 
 	trace_contents = brushmask;
-	FastVectorCopy (*start, trace_start);
-	FastVectorCopy (*end, trace_end);
-	FastVectorCopy (*mins, trace_mins);
-	FastVectorCopy (*maxs, trace_maxs);
+	FastVectorCopy (start, trace_start);
+	FastVectorCopy (end, trace_end);
+	FastVectorCopy (mins, trace_mins);
+	FastVectorCopy (maxs, trace_maxs);
 
 	//
 	// check for position test special case
@@ -1656,7 +1654,7 @@ trace_t		CM_BoxTrace (vec3_t start, vec3_t end,
 			if (trace_trace.allsolid)
 				break;
 		}
-		FastVectorCopy (*start, trace_trace.endpos);
+		FastVectorCopy (start, trace_trace.endpos);
 		return trace_trace;
 	}
 
@@ -1685,7 +1683,7 @@ trace_t		CM_BoxTrace (vec3_t start, vec3_t end,
 
 	if (trace_trace.fraction == 1.0f)
 	{
-		FastVectorCopy (*end, trace_trace.endpos);
+		FastVectorCopy (end, trace_trace.endpos);
 	}
 	else
 	{

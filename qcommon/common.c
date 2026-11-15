@@ -188,7 +188,7 @@ tagmalloc_tag_t tagmalloc_tags[] =
 	{TAGMALLOC_LINK, "LINK", 0},
 	{TAGMALLOC_CLIENTS, "CLIENTS", 0},
 	{TAGMALLOC_CL_ENTS, "CL_ENTS", 0},
-	{TAGMALLOC_CL_BASELINES, "CL_BASELINES", 0},
+	//{TAGMALLOC_CL_BASELINES, "CL_BASELINES", 0},
 	{TAGMALLOC_CL_MESSAGES, "CL_MESSAGES", 0},
 	{TAGMALLOC_CL_PARTICLES, "CL_PARTICLES", 0},
 
@@ -281,12 +281,19 @@ void Com_Printf (const char *fmt, int level, ...)
 
 	if (rd_target)
 	{
+		// MH: skip extra buffering when redirecting to a client
+		if (rd_target & 0x100) // RD_CLIENTNUM
+		{
+			rd_flush(rd_target, msg);
+			return;
+		}
+
 		if ((strlen (msg) + strlen(rd_buffer)) > (rd_buffersize - 1))
 		{
 			rd_flush(rd_target, rd_buffer);
 			*rd_buffer = 0;
 		}
-		strcat (rd_buffer, msg);
+		strncat (rd_buffer, msg, rd_buffersize - 1);
 		return;
 	}
 
@@ -2148,13 +2155,12 @@ void *Z_Realloc (void *ptr, int size)
 	if (size < 0)
 		Com_Error (ERR_DIE, "Z_Realloc: Illegal allocation size of %d bytes from %p", size,
 #if defined _WIN32
-		_ReturnAddress (),
+		_ReturnAddress ());
 #elif defined LINUX
-		__builtin_return_address (0), 
+		__builtin_return_address (0));
 #else
-		NULL,
+		NULL);
 #endif
-		0);
 
 	size = size + sizeof(zhead_t);
 	z = realloc(z, size);
@@ -2169,6 +2175,10 @@ void *Z_Realloc (void *ptr, int size)
 		NULL,
 #endif		
 		z_bytes, z_count);
+
+	// realloc may have moved the block, so relink it: both neighbours still point at the old address.
+	z->prev->next = z;
+	z->next->prev = z;
 
 	z_bytes += size - z->size;
 	z->size = size;
@@ -2661,10 +2671,10 @@ void Qcommon_Init (int argc, char **argv)
 	logfile_timestamp = Cvar_Get ("logfile_timestamp", "1", 0);
 	logfile_timestamp_format = Cvar_Get ("logfile_timestamp_format", "[%Y-%m-%d %H:%M]", 0);
 	logfile_name = Cvar_Get ("logfile_name", "qconsole.log", 0);
-	logfile_filterlevel = Cvar_Get ("logfile_filterlevel", "0", 0);
+	logfile_filterlevel = Cvar_Get ("logfile_filterlevel", va("%d", LOG_CONNECT), 0); // MH: exclude connection info by default
 	logfile_active->changed = _logfile_changed;
 
-	con_filterlevel = Cvar_Get ("con_filterlevel", "0", 0);
+	con_filterlevel = Cvar_Get ("con_filterlevel", va("%d", LOG_CONNECT), 0); // MH: exclude connection info by default
 
 #ifndef DEDICATED_ONLY
 	showtrace = Cvar_Get ("showtrace", "0", 0);

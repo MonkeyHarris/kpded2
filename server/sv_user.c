@@ -38,7 +38,7 @@ char	svBeginStuffString[1100];
 #define fstat _fstati64
 #endif
 
-download_t *downloads = NULL;
+download_t *downloads;
 
 #ifdef _WIN32
 static unsigned __stdcall CacheDownload(void *arg)
@@ -54,8 +54,6 @@ static void *CacheDownload(void *arg)
 
 	if (d->compbuf)
 	{
-		if (sv_compress_downloads->intvalue > Z_BEST_COMPRESSION)
-			Cvar_Set ("sv_compress_downloads", va("%d", Z_BEST_COMPRESSION));
 		memset(&zs, 0, sizeof(zs));
 		deflateInit2(&zs, sv_compress_downloads->intvalue, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
 		zs.next_out = d->compbuf;
@@ -72,10 +70,10 @@ static void *CacheDownload(void *arg)
 		if (d->compbuf)
 		{
 			if (!zs.next_in)
-			{
+			{ // make the first 1KB available as soon as possible
 				zs.next_in = buf;
 				zs.avail_in = 1024;
-				deflate(&zs, Z_PARTIAL_FLUSH);
+				deflate(&zs, Z_BLOCK);
 				zs.avail_in += r - 1024;
 			}
 			else
@@ -83,33 +81,53 @@ static void *CacheDownload(void *arg)
 				zs.next_in = buf;
 				zs.avail_in = r;
 			}
-			if ((r = deflate(&zs, 0)) || !zs.avail_out)
-			{
-				if (r)
-					Com_Printf ("Download compression error (%d)\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, r);
+			d->compres = deflate(&zs, 0);
+			if (d->compres || !zs.avail_out)
 				break;
-			}
 		}
 	}
 	while (c > 0);
 	if (d->compbuf)
 	{
-		if (!c && deflate(&zs, Z_FINISH) == Z_STREAM_END)
-		{
+		if (!c && (d->compres = deflate(&zs, Z_FINISH)) == Z_STREAM_END)
 			d->compsize = zs.total_out;
-			d->compbuf = Z_Realloc(d->compbuf, d->compsize);
-			Com_Printf ("Compressed %s from %d to %d (%d%%)\n", LOG_SERVER|LOG_DOWNLOAD|LOG_NOTICE, d->name, d->size - d->offset, d->compsize, 100 * d->compsize / (d->size - d->offset));
-		}
-		else
-		{
-			Z_Free(d->compbuf);
-			d->compbuf = NULL;
-		}
 		deflateEnd(&zs);
 	}
 	close(d->fd);
 	d->fd = -1;
 	return 0;
+}
+
+qboolean CheckCachedDownload(download_t *download)
+{
+	if (download->fd != -1)
+		return false;
+
+	if (download->compbuf)
+	{
+		if (download->compsize)
+		{
+			if (download->compres)
+			{
+				download->compbuf = Z_Realloc(download->compbuf, download->compsize);
+				Com_Printf("Compressed %s from %d to %d (%d%%)\n", LOG_SERVER | LOG_DOWNLOAD | LOG_NOTICE,
+					download->name, download->size - download->offset, download->compsize, 100 * download->compsize / (download->size - download->offset));
+			}
+		}
+		else
+		{
+			if (download->compbuf)
+			{
+				Z_Free(download->compbuf);
+				download->compbuf = NULL;
+			}
+			if (download->compres)
+				Com_Printf("Download compression error (%d)\n", LOG_SERVER | LOG_DOWNLOAD | LOG_WARNING, download->compres);
+		}
+		download->compres = 0;
+	}
+
+	return true;
 }
 
 download_t *NewCachedDownload(client_t *cl, qboolean compress)
@@ -180,18 +198,15 @@ download_t *NewCachedDownload(client_t *cl, qboolean compress)
 
 void ReleaseCachedDownload(download_t *download)
 {
-	download_t *d = downloads, *p = NULL;
-	while (d)
+	download_t **p = &downloads, *d;
+	while (d = *p)
 	{
 		if (d == download)
 		{
 			d->refc--;
 			if (!d->refc && d->compbuf && d->offset)
 			{
-				if (p)
-					p->next = d->next;
-				else
-					downloads = d->next;
+				*p = d->next;
 				Sys_WaitThread(d->thread);
 				Z_Free(d->compbuf);
 				Z_Free(d->name);
@@ -199,23 +214,18 @@ void ReleaseCachedDownload(download_t *download)
 			}
 			return;
 		}
-		p = d;
-		d = d->next;
+		p = &d->next;
 	}
 }
 
 void ClearCachedDownloads()
 {
-	download_t *d = downloads, *p = NULL;
-	while (d)
+	download_t **p = &downloads, *d;
+	while (d = *p)
 	{
-		download_t *n = d->next;
 		if (!d->refc)
 		{
-			if (p)
-				p->next = n;
-			else
-				downloads = n;
+			*p = d->next;
 			Sys_WaitThread(d->thread);
 			if (d->compbuf)
 				Z_Free(d->compbuf);
@@ -223,8 +233,7 @@ void ClearCachedDownloads()
 			Z_Free(d);
 		}
 		else
-			p = d;
-		d = n;
+			p = &d->next;
 	}
 }
 #endif
@@ -354,8 +363,8 @@ recheckdl:
 					start = CS_IMAGES + MAX_IMAGES;
 					continue;
 				}
-				// latest patch will request CS_SOUND files itself so don't send those again
-				if (sv_client->patched >= 9 && !strncmp(sv.configstrings[cs], "sound/", 6))
+				// don't push CS_SOUND files when client will request them itself (assuming newer/custom clients will do so)
+				if ((sv_client->protocol_version > 121 || sv_client->patched >= 9) && !strncmp(sv.configstrings[cs], "sound/", 6))
 				{
 					int i;
 					for (i = 1; i < MAX_SOUNDS; i++)
@@ -366,6 +375,12 @@ recheckdl:
 							goto recheckdl;
 					}
 				}
+				// don't push sky files when client will request them itself (doesn't include winrefl)
+				if ((sv_client->protocol_version > 121 || sv_client->patched >= 12) && !strncmp(sv.configstrings[cs], "env/", 4) && strcmp(sv.configstrings[cs] + strlen(sv.configstrings[cs]) - 11, "winrefl.tga"))
+					goto recheckdl;
+				// don't send hi-res files without supporting patch
+				if (sv_client->patched < 10 && !strncmp(sv.configstrings[cs], "hires/", 6))
+					goto recheckdl;
 			}
 #endif
 			if (sv.configstrings[cs][0])
@@ -747,21 +762,6 @@ static void SV_New_f (void)
 
 	SV_AddMessage (sv_client, true);
 
-#if !KINGPIN
-	if (sv_fps->intvalue != 10)
-	{
-		if (sv_client->protocol == PROTOCOL_R1Q2)
-		{
-			/*MSG_WriteByte (svc_setting);
-			MSG_WriteLong (SVSET_FPS);
-			MSG_WriteLong (sv_fps->intvalue);
-			SV_AddMessage (sv_client, true);*/
-		}
-		else
-			SV_ClientPrintf (sv_client, PRINT_CHAT, "NOTE: This is a %d FPS server. You will experience reduced latency and smoother gameplay if you use a compatible client such as R1Q2, AprQ2 or EGL.\n", sv_fps->intvalue);
-	}
-#endif
-
 	//r1: we have to send another \n in case serverdata caused game switch -> autoexec without \n
 	//this will still cause failure if the last line of autoexec exec's another config for example.
 	MSG_BeginWriting (svc_stufftext);
@@ -778,7 +778,6 @@ static void SV_New_f (void)
 		}
 	}
 
-#if !KINGPIN
 	if (!sv_client->versionString)
 	{
 		MSG_BeginWriting (svc_stufftext);
@@ -787,7 +786,6 @@ static void SV_New_f (void)
 		);
 		SV_AddMessage (sv_client, true);
 	}
-#endif
 
 #if KINGPIN
 	// MH: fix the default rate setting
@@ -805,9 +803,7 @@ static void SV_New_f (void)
 	while (bans->next)
 	{
 		bans = bans->next;
-#if !KINGPIN
 		if (!(!sv_client->versionString && !strcmp (bans->varname, "version")))
-#endif
 		{
 			MSG_BeginWriting (svc_stufftext);
 			MSG_WriteString (va("cmd \177c %s $%s\n", bans->varname, bans->varname));
@@ -818,6 +814,30 @@ static void SV_New_f (void)
 	// MH: only sending these on new connections (not gamemap changes)
 	if (!sv_client->spawncount)
 	{
+		if (sv_fps->intvalue != 10)
+		{
+#if KINGPIN
+			if (sv_client->has_varfps)
+			{
+				MSG_BeginWriting(svc_stufftext);
+				MSG_WriteString(va("\177p fps %d\n", sv_fps->intvalue));
+				SV_AddMessage(sv_client, true);
+			}
+			else
+				SV_ClientPrintf(sv_client, PRINT_CHAT, "NOTE: This is a %d FPS server. You will experience reduced latency if you use the latest MH patch or a compatible client.\n", sv_fps->intvalue);
+#else
+			if (sv_client->protocol == PROTOCOL_R1Q2)
+			{
+				/*MSG_WriteByte (svc_setting);
+				MSG_WriteLong (SVSET_FPS);
+				MSG_WriteLong (sv_fps->intvalue);
+				SV_AddMessage (sv_client, true);*/
+			}
+			else
+				SV_ClientPrintf(sv_client, PRINT_CHAT, "NOTE: This is a %d FPS server. You will experience reduced latency and smoother gameplay if you use a compatible client such as R1Q2, AprQ2 or EGL.\n", sv_fps->intvalue);
+#endif
+		}
+
 		if (svConnectStuffString[0])
 		{
 			MSG_BeginWriting (svc_stufftext);
@@ -826,22 +846,28 @@ static void SV_New_f (void)
 		}
 
 #if KINGPIN
-		// MH: let patched client know compression is supported by server
-		if (sv_client->patched >= 4 && sv_compress->intvalue > 0)
+		// MH: let patched client know compression is supported by server (11+ requests it in connect packet)
+		if (sv_compress->intvalue > 0 && sv_client->patched >= 4 && sv_client->patched < 11)
 		{
 			MSG_BeginWriting (svc_stufftext);
 			MSG_WriteString ("\177p cmp\n");
 			SV_AddMessage (sv_client, true);
 		}
+
+		// MH: let patched client know improved PM_SnapPosition is used
+		if (sv_client->has_snapfix)
+		{
+			MSG_BeginWriting (svc_stufftext);
+			MSG_WriteString ("\177p snp\n");
+			SV_AddMessage (sv_client, true);
+		}
+
+		// MH: check parental lock
+		MSG_BeginWriting (svc_stufftext);
+		MSG_WriteString ("cmd \177c \177nc $nocurse $cl_parental_lock $cl_parental_override\n");
+		SV_AddMessage (sv_client, true);
 #endif
 	}
-
-#if KINGPIN
-	// MH: check parental lock
-	MSG_BeginWriting (svc_stufftext);
-	MSG_WriteString ("cmd \177c \177nc $nocurse $cl_parental_lock $cl_parental_override\n");
-	SV_AddMessage (sv_client, true);
-#endif
 
 	// MH: retain current spawncount value to detect a map change while downloading
 	sv_client->spawncount = svs.spawncount;
@@ -1121,7 +1147,6 @@ static void SV_BadCommand_f (void)
 
 void SV_ClientBegin (client_t *cl)
 {
-#if !KINGPIN
 	if (!cl->versionString)
 	{
 		//r1: they didn't respond to version probe
@@ -1129,9 +1154,7 @@ void SV_ClientBegin (client_t *cl)
 		SV_DropClient (cl, false);
 		return;
 	}
-	else
-#endif
-	if (cl->reconnect_var[0])
+	else if (cl->reconnect_var[0])
 	{
 		//r1: or the reconnect cvar...
 		Com_Printf ("WARNING: Client %s[%s] didn't respond to reconnect check, hacked/broken client? Client dropped.\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
@@ -1140,10 +1163,15 @@ void SV_ClientBegin (client_t *cl)
 	}
 	else if (cl->download)
 	{
-		//r1: they're still downloading? shouldn't be...
-		// MH: don't kick because the client may just have a file writing issue affecting downloads
-		Com_Printf ("WARNING: Begin from %s[%s] while still downloading.\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
+#if KINGPIN
+		// MH: free download stuff
 		SV_CloseDownload(cl);
+#else
+		//r1: they're still downloading? shouldn't be...
+		Com_Printf ("WARNING: Begin from %s[%s] while still downloading.\n", LOG_SERVER|LOG_WARNING, cl->name, NET_AdrToString (&cl->netchan.remote_address));
+		SV_DropClient (cl, false);
+		return;
+#endif
 	}
 
 	if (cl->spawncount != svs.spawncount )
@@ -1157,15 +1185,24 @@ void SV_ClientBegin (client_t *cl)
 		return;
 	}
 
-#if !KINGPIN
 	//start everyone out at 10 fps if they didn't specify otherwise
 	if (!cl->settings[CLSET_FPS])
 		cl->settings[CLSET_FPS] = 10;
+#if KINGPIN
+	// MH: inform the game
+	if (svs.game_features & GMF_VARIABLE_FPS)
+		cl->edict->client->framerate = cl->settings[CLSET_FPS];
 #endif
+
+	// MH: set framenum divisor
+	cl->framediv = sv_fps->intvalue / cl->settings[CLSET_FPS];
 
 	cl->downloadsize = 0;
 
 	cl->state = cs_spawned;
+
+	// MH: reset client-private entity information
+	memset(cl->entity_state, 0, sizeof(cl->entity_state));
 
 	// MH: write serverdata to client demo
 	if (cl->demofile)
@@ -1199,7 +1236,7 @@ void SV_ClientBegin (client_t *cl)
 		}
 	}
 
-	if (!cl->patched)
+	if (!cl->patched && !cl->has_xdownload)
 	{
 		if (cl->cl_maxfps && cl->cl_maxfps != -1)
 		{
@@ -1210,13 +1247,6 @@ void SV_ClientBegin (client_t *cl)
 			else
 				MSG_WriteString (va("set cl_maxfps %d\nset kpded2_fps \"\"\n", cl->cl_maxfps));
 			SV_AddMessage (cl, true);
-			// MH: reset rate too
-			if (cl->rate < 33334 && Cvar_VariableString ("clientdir")[0])
-			{
-				MSG_BeginWriting (svc_stufftext);
-				MSG_WriteString (va("set rate %d\n", cl->rate));
-				SV_AddMessage (cl, true);
-			}
 			cl->cl_maxfps = 0;
 		}
 		else if (!cl->fps)
@@ -1239,15 +1269,6 @@ void SV_ClientBegin (client_t *cl)
 	// call the game begin function
 	ge->ClientBegin (cl->edict);
 
-	//give them some movement
-
-	//r1: give appropriate amount of movement, except on a givemsec frame.
-	cl->commandMsec = sv_msecs->intvalue - (sv.framenum & 15) * 100; // MH: fixed
-
-	cl->commandMsecOverflowCount = 0;
-	cl->totalMsecUsed = 0;
-	cl->initialRealTime = 0;
-
 	//r1: this is in bad place
 	//Cbuf_InsertFromDefer ();
 }
@@ -1258,17 +1279,9 @@ static void ClientLoadNewPAK()
 {
 	Com_DPrintf ("Reconnecting %s to load new PAK file\n", sv_client->name);
 
-	// reset rate
-	if (!sv_client->patched && sv_client->rate < 33334)
-	{
-		MSG_BeginWriting (svc_stufftext);
-		MSG_WriteString (va("set rate %d\n", sv_client->rate));
-		SV_AddMessage (sv_client, true);
-	}
-
 	// the client needs to change "game" to load new PAK file(s)
 	MSG_BeginWriting (svc_stufftext);
-	MSG_WriteString ("echo \"Reconnecting to load the new PAK file...\"\ndisconnect\ngame main\nreconnect\n");
+	MSG_WriteString ("echo \"Reconnecting to load the new PAK file...\"\ndisconnect\ngame -\nreconnect\n");
 	SV_AddMessage (sv_client, true);
 	sv_client->edict->client->ping = -2; // indicate to the game that the player is reconnecting to load the PAK
 	SV_DropClient (sv_client, true);
@@ -1294,7 +1307,7 @@ static void SV_Begin_f (void)
 
 #if KINGPIN
 	// MH: load downloaded PAK file(s)
-	if (sv_client->downloadpak && !sv_client->download)
+	if (sv_client->downloadpak)
 	{
 		ClientLoadNewPAK();
 		return;
@@ -1536,7 +1549,7 @@ void PushDownload (client_t *cl, qboolean start)
 	if (r < 0)
 		return;
 
-	if (cl->patched >= 4)
+	if (cl->has_xdownload)
 	{
 		// svc_xdownload message for patched client
 		if (r > 1366)
@@ -1578,8 +1591,8 @@ void PushDownload (client_t *cl, qboolean start)
 	if (cl->downloadcount < cl->downloadpos)
 		cl->downloadcount = cl->downloadpos;
 
-	// first and last blocks are sent in reliable messages
-	if (!start && cl->downloadcount != cl->downloadsize)
+	// first block is sent in a reliable message
+	if (!start)
 	{
 		int msglen = MSG_GetLength();
 		int packetdup = cl->netchan.packetdup;
@@ -1604,12 +1617,6 @@ void PushDownload (client_t *cl, qboolean start)
 	}
 	else
 		SV_AddMessage (cl, true);
-
-	if (cl->downloadcount != cl->downloadsize)
-		return;
-
-	// free download stuff
-	SV_CloseDownload(cl);
 }
 
 // MH: handle a download chunk request
@@ -1631,10 +1638,10 @@ void SV_NextPushDownload_f (void)
 		{
 			if (sv_client->downloadtokens < 1)
 				return;
-			sv_client->downloadtokens -= (sv_client->patched >= 4 ? 1.333f : 1);
+			sv_client->downloadtokens -= (sv_client->has_xdownload ? 1.333f : 1);
 		}
 
-		if (sv_client->patched >= 4)
+		if (sv_client->has_xdownload)
 		{
 			offset = atoi(Cmd_Argv(n)) * 1366;
 			if (!sv_client->downloadcache)
@@ -1656,7 +1663,7 @@ void SV_NextPushDownload_f (void)
 		PushDownload(sv_client, false);
 
 		// patched clients can request multiple chunks at a time
-		if (sv_client->patched < 4 || !sv_client->download)
+		if (!sv_client->has_xdownload || !sv_client->download)
 			break;
 	}
 }
@@ -1676,7 +1683,7 @@ int GetDownloadRate()
 			if (svs.clients[j].download)
 			{
 				c++;
-				if (svs.clients[j].patched)
+				if (svs.clients[j].patched || svs.clients[j].has_xdownload)
 					cp++;
 			}
 			else
@@ -1728,10 +1735,13 @@ static void SV_BeginDownload_f(void)
 	size_t		length;
 	qboolean	valid;
 #if KINGPIN
-	int			fileargc;
-	char		tempname[128];
+	char		*pe;
 	qboolean	ispak = false;
 #endif
+
+	// MH: free previous download
+	if (sv_client->download)
+		SV_CloseDownload(sv_client);
 
 	// MH: don't waste time on files from a previous map
 	if (sv_client->spawncount != svs.spawncount)
@@ -1741,8 +1751,6 @@ static void SV_BeginDownload_f(void)
 		SV_New_f ();
 		return;
 	}
-
-	name = Cmd_Argv(1);
 
 #if KINGPIN
 	// MH: should never happen, but just in case (exploit?)
@@ -1767,34 +1775,31 @@ static void SV_BeginDownload_f(void)
 		return;
 	}
 
-	// MH: the Kingpin client doesn't enclose the filename in quotes, so spaces cause trouble
-	for (fileargc=Cmd_Argc()-1; fileargc>1; fileargc--)
+	// MH: can't reliably use Cmd_Argv because there may be spaces in the filename and no quotes
+	name = Cmd_Args();
+	pe = NULL;
+	for (p = name + strlen(name); p != name;)
 	{
-		for (p=Cmd_Argv(fileargc); *p; p++)
-			if (*p < '0' || *p > '9') break;
-		if (*p) break;
+		p--;
+		if (*p == ' ')
+			pe = p;
+		else if (*p < '0' || *p > '9')
+			break;
 	}
-	if (fileargc > 1)
+	if (!pe)
 	{
-		// MH: the filename apparently spans multiple args, so join them
-		int i;
-		if (strlen(name) >= sizeof(tempname))
-			goto invalid;
-		name = strcpy(tempname, name);
-		for (i=2; i<=fileargc; i++)
-		{
-			p = Cmd_Argv(i);
-			if (strlen(tempname) + 1 + strlen(p) >= sizeof(tempname))
-				goto invalid;
-			strcat(tempname, " ");
-			strcat(tempname, p);
-		}
+		Com_Printf("Dropping %s for invalid download request.\n", LOG_SERVER | LOG_DOWNLOAD, sv_client->name);
+		SV_ClientPrintf(sv_client, PRINT_HIGH, "Invalid download request\n");
+		SV_DropClient(sv_client, true);
+		return;
 	}
-
-	sv_client->downloadid = atoi(Cmd_Argv(fileargc + 1));
-	if (Cmd_Argc() > fileargc + 2)
-		offset = atoi(Cmd_Argv(fileargc + 2)) << 10; // downloaded offset
+	*pe = 0;
+	sv_client->downloadid = atoi(pe + 1);
+	if ((p = strchr(pe + 1, ' ')))
+		offset = atoi(p + 1) << 10; // downloaded offset
 #else
+	name = Cmd_Argv(1);
+
 	if (Cmd_Argc() > 2)
 		offset = atoi(Cmd_Argv(2)); // downloaded offset
 #endif
@@ -1846,7 +1851,7 @@ static void SV_BeginDownload_f(void)
 		MSG_BeginWriting (svc_download);
 #if KINGPIN
 		// MH: tell patched client to not show standard download fail message
-		if (sv_client->patched)
+		if (sv_client->patched || sv_client->has_xdownload)
 			MSG_WriteShort (-2);
 		else
 #endif
@@ -2000,7 +2005,7 @@ static void SV_BeginDownload_f(void)
 
 #if KINGPIN
 	// MH: if just downloaded a PAK file then tell client to load it
-	if (!ispak && sv_client->downloadpak && !sv_client->download)
+	if (!ispak && sv_client->downloadpak)
 	{
 		ClientLoadNewPAK();
 		return;
@@ -2035,15 +2040,6 @@ invalid:
 		return;
 	}
 
-	//r1: should this ever happen?
-	if (sv_client->download)
-	{
-		Com_Printf ("WARNING: Client %s started a download '%s' with an already existing download of '%s'.\n", LOG_SERVER|LOG_DOWNLOAD|LOG_WARNING, sv_client->name, name, sv_client->downloadFileName);
-
-		// MH: free download stuff
-		SV_CloseDownload(sv_client);
-	}
-
 	sv_client->downloadsize = FS_LoadFile (name, NULL);
 
 	if (sv_client->downloadsize == -1)
@@ -2068,7 +2064,7 @@ fail:
 		Com_DPrintf ("Refusing to download %s to %s\n", name, sv_client->name);
 		SV_ClientPrintf (sv_client, PRINT_HIGH, "Download refused: file is in %s\n", strrchr(lastpakfile, '/') + 1);
 		MSG_BeginWriting (svc_download);
-		if (sv_client->patched)
+		if (sv_client->patched || sv_client->has_xdownload)
 			MSG_WriteShort (-2);
 		else
 			MSG_WriteShort (-1);
@@ -2089,17 +2085,13 @@ fail:
 		MSG_BeginWriting (svc_download);
 #if KINGPIN
 		// MH: tell patched client to not show standard download fail message
-		if (sv_client->patched)
+		if (sv_client->patched || sv_client->has_xdownload)
 			MSG_WriteShort (-2);
 		else
 #endif
 		MSG_WriteShort (-1);
 		MSG_WriteByte (0);
 		SV_AddMessage (sv_client, true);
-
-		//FS_FreeFile (sv_client->download);
-		//sv_client->download = NULL;
-
 		Com_Printf ("Refused %s to %s because it exceeds sv_max_download_size\n", LOG_SERVER|LOG_DOWNLOAD|LOG_NOTICE, name, sv_client->name);
 		return;
 	}
@@ -2129,17 +2121,14 @@ fail:
 
 		MSG_BeginWriting (svc_download);
 #if KINGPIN
-		// MH: tell patched client to not show standard download fail message (v4 will also delete the existing file)
-		if (sv_client->patched)
+		// MH: tell patched client to not show standard download fail message and delete the existing file
+		if (sv_client->patched || sv_client->has_xdownload)
 			MSG_WriteShort (-3);
 		else
 #endif
 		MSG_WriteShort (-1);
 		MSG_WriteByte (0);
 		SV_AddMessage (sv_client, true);
-
-		//FS_FreeFile (sv_client->download);
-		//sv_client->download = NULL;
 		return;		
 	}
 	else if (offset == sv_client->downloadsize)
@@ -2149,9 +2138,6 @@ fail:
 		MSG_WriteShort (0);
 		MSG_WriteByte (100);
 		SV_AddMessage (sv_client, true);
-
-		//FS_FreeFile (sv_client->download);
-		//sv_client->download = NULL;
 		return;
 	}
 
@@ -2234,39 +2220,38 @@ fail:
 	{
 		// MH: set initial download tokens (allows 0.5s burst)
 		int dlrate = GetDownloadRate();
-		sv_client->downloadtokens = dlrate / 2.f;
+		sv_client->downloadtokens = dlrate * 0.5f;
 		// MH: update patched client's download speed limit
-		if (sv_client->patched && sv_client->downloadrate != dlrate)
+		if ((sv_client->patched || sv_client->has_xdownload) && sv_client->downloadrate != dlrate)
 		{
 			sv_client->downloadrate = dlrate;
 			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va("\177p dlr %d\n", dlrate));
+			// MH: 2nd arg (1) informs that the final block doesn't need to be delayed until after all others are received (because the download is kept open)
+			MSG_WriteString (va("\177p dlr %d 1\n", dlrate));
 			SV_AddMessage (sv_client, true);
 		}
 	}
 
 	// MH: set non-patched client's download speed limit
-	if (!sv_client->patched)
+	if (!sv_client->patched && !sv_client->has_xdownload && !sv_client->cl_maxfps)
 	{
-		if (!sv_client->cl_maxfps)
-		{
-			MSG_BeginWriting (svc_stufftext);
-			if (sv_client->fps <= 60)
-				MSG_WriteString ("cmd \177c \177d1 $kpded2_fps $cl_maxfps / $gl_swapinterval\n");
-			else
-				MSG_WriteString ("cmd \177c \177d1 $kpded2_fps $cl_maxfps\n");
-			SV_AddMessage (sv_client, true);
-		}
+		MSG_BeginWriting (svc_stufftext);
+		MSG_WriteString ("cmd \177c \177d1 $kpded2_fps $cl_maxfps / $gl_swapinterval\n");
+		SV_AddMessage (sv_client, true);
 	}
 
-	// MH: if compression is available and the file is over 100KB and not a WAV, compress it for download
-	if (sv_compress_downloads->intvalue > 0 && sv_client->patched >= 4 && sv_client->downloadsize - offset >= 100000 && !strstr(name, ".wav"))
+	// MH: compress it if compression is available and the download is over 100KB and not a WAV/PNG
+	if (sv_compress_downloads->intvalue > 0 && sv_client->has_xdownload && sv_client->downloadsize - offset >= 100000 && !strstr(name, ".wav") && !strstr(name, ".png"))
+	{
+		if (sv_compress_downloads->intvalue > Z_BEST_COMPRESSION)
+			Cvar_Set("sv_compress_downloads", va("%d", Z_BEST_COMPRESSION));
 		sv_client->downloadcache = NewCachedDownload(sv_client, true);
+	}
 	// MH: if enabled, cache the file in memory for download (map should already be cached)
 	if (!sv_client->downloadcache && sv_download_precache->intvalue && strncmp(name, "maps/", 5))
 		sv_client->downloadcache = NewCachedDownload(sv_client, false);
 	// MH: if not compressing/caching, begin sending the file immediately
-	if (!sv_client->downloadcache || sv_client->downloadcache->fd == -1)
+	if (!sv_client->downloadcache || CheckCachedDownload(sv_client->downloadcache))
 		PushDownload(sv_client, true);
 #else
 	SV_NextDownload_f ();
@@ -2359,37 +2344,47 @@ static void SV_ShowServerinfo_f (void)
 	SV_ClientPrintf (sv_client, PRINT_HIGH, "%s\n", s);
 }
 
-#if !KINGPIN
 static void SV_ClientServerinfo_f (void)
 {
 	const char	*strafejump_msg;
 	const char	*optimize_msg;
 	int			maxLen;
 
+#if !KINGPIN
 	strafejump_msg = sv_strafejump_hack->intvalue == 2 ? "Forced" : sv_strafejump_hack->intvalue ? "Enabled (requires protocol 35 client)" : "Disabled";
 	optimize_msg = sv_optimize_deltas->intvalue == 2 ? "Forced" : sv_optimize_deltas->intvalue ? "Enabled" : "Disabled";
+#endif
 
+#if !KINGPIN
 	maxLen = Cvar_IntValue ("net_maxmsglen");
 	if (maxLen == 0)
 		maxLen = MAX_USABLEMSG;
+#endif
 
 	SV_ClientPrintf (sv_client, PRINT_HIGH, 
 		"Server Protocol Settings\n"
 		"------------------------\n"
 		"Server FPS     : %d (%d ms)\n"
 		"Your FPS       : %lu (%lu ms)\n"
+#if KINGPIN
+		,
+#else
 		"Your protocol  : %d\n"
 		"Your max packet: %d (server max allowed: %d)\n"
 		"Strafejump hack: %s\n"
 		"Optimize deltas: %s\n",
+#endif
 		sv_fps->intvalue, 1000 / sv_fps->intvalue,
 		sv_client->settings[CLSET_FPS], 1000 / sv_client->settings[CLSET_FPS],
+#if KINGPIN
+		0);
+#else
 		sv_client->protocol,
 		sv_client->netchan.message.buffsize, maxLen,
 		strafejump_msg,
 		optimize_msg);
-}
 #endif
+}
 
 static void SV_NoGameData_f (void)
 {
@@ -2506,7 +2501,6 @@ static void SV_CvarResult_f (void)
 
 	result = Cmd_Args2(2);
 
-#if !KINGPIN
 	if (!strcmp (Cmd_Argv(1), "version"))
 	{
 		if (!sv_client->versionString && dedicated->intvalue)
@@ -2515,37 +2509,35 @@ static void SV_CvarResult_f (void)
 			Z_Free (sv_client->versionString);
 		sv_client->versionString = CopyString (result, TAGMALLOC_CVARBANS);
 	}
-	else
-#endif
-	if (!strcmp (Cmd_Argv(1), sv_client->reconnect_var))
+	else if (!strcmp (Cmd_Argv(1), sv_client->reconnect_var))
 	{
 		sv_client->reconnect_var[0] = sv_client->reconnect_value[0] = 0;
 		sv_client->reconnect_done = true;
 		return;
 	}
-	// MH: check that cl_maxfps is within sv_minpps - sv_fpsflood range
+	// MH: check that cl_maxfps is within sv_minpps - sv_maxpps range
 	else if (!strcmp (Cmd_Argv(1), "\177fps"))
 	{
-		sv_client->cl_maxfps = atoi(result);
-		if (!sv_client->cl_maxfps)
-		{
-			sv_client->cl_maxfps = -1;
+		int minpps;
+		if (sv_client->cl_maxfps > 0)
 			return;
-		}
-		if (sv_fpsflood->intvalue && sv_client->cl_maxfps > sv_fpsflood->intvalue)
+		sv_client->cl_maxfps = atoi(result);
+		// MH: require clients to at least match the server's FPS to avoid very stuttery movement
+		minpps = ceil(1000.f / (1000 / (sv_minpps->intvalue > sv_fps->intvalue ? sv_minpps->intvalue : sv_fps->intvalue)));
+		if (sv_maxpps->intvalue && sv_client->cl_maxfps > sv_maxpps->intvalue)
 		{
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va ("set cl_maxfps %d\n", sv_fpsflood->intvalue));
-			SV_AddMessage (sv_client, true);
-			SV_ClientPrintf (sv_client, PRINT_HIGH, "Server restricting cl_maxfps to %d\n", sv_fpsflood->intvalue);
+			SV_ClientPrintf(sv_client, PRINT_HIGH, "Server restricting cl_maxfps to %d\n", sv_maxpps->intvalue);
+			sv_client->cl_maxfps = sv_maxpps->intvalue;
 		}
-		// MH: actual FPS is usually lower than cl_maxfps, so using a slightly higher value
-		else if (sv_minpps->intvalue && sv_client->cl_maxfps < (int)(sv_minpps->value * 1.1))
-		{
-			MSG_BeginWriting (svc_stufftext);
-			MSG_WriteString (va ("set cl_maxfps %d\n", (int)(sv_minpps->value * 1.1)));
-			SV_AddMessage (sv_client, true);
-		}
+		else if (sv_client->cl_maxfps < minpps)
+			sv_client->cl_maxfps = minpps;
+		else
+			return;
+		MSG_BeginWriting(svc_stufftext);
+		MSG_WriteString(va("set cl_maxfps %d\n", sv_client->cl_maxfps));
+		SV_AddMessage(sv_client, true);
+		// MH: restart packet counts
+		sv_client->lastfpscheck = 0;
 		return;
 	}
 #if KINGPIN
@@ -2568,39 +2560,26 @@ static void SV_CvarResult_f (void)
 	{
 		if (sv_client->state == cs_spawning)
 		{
-			char *d;
+			const char *d = strchr(result, '/');
 			int rate;
 			sv_client->cl_maxfps = atoi(result);
-			if (!sv_client->cl_maxfps)
+			if (!sv_client->cl_maxfps || !d)
 			{
 				sv_client->cl_maxfps = -1;
 				return;
 			}
-			if (sv_client->cl_maxfps > 0)
-			{
-				d = strchr(result,'/');
-				if (d && atoi(d + 1))
-					sv_client->cl_maxfps = -sv_client->cl_maxfps;
-			}
+			if (sv_client->cl_maxfps > 0 && atoi(d + 1))
+				sv_client->cl_maxfps = -sv_client->cl_maxfps;
 			rate = GetDownloadRate();
 			if (rate > 200) // no higher than 200KB/s
 				rate = 200;
 			sv_client->downloadrate = rate;
 			MSG_BeginWriting (svc_stufftext);
 			if (sv_client->cl_maxfps < 0)
-				MSG_WriteString (va ("set kpded2_fps %d\nset cl_maxfps %d\nset gl_swapinterval 0\n", sv_client->cl_maxfps, rate));
-			else if (d)
-				MSG_WriteString (va ("set kpded2_fps %d\nset cl_maxfps %d\nset gl_swapinterval 1\nset gl_swapinterval 0\n", sv_client->cl_maxfps, rate)); // vsync off fix for Nvidia drivers
+				MSG_WriteString(va("set kpded2_fps %d\nset cl_maxfps %d\nset gl_swapinterval 0\n", sv_client->cl_maxfps, rate));
 			else
-				MSG_WriteString (va ("set kpded2_fps %d\nset cl_maxfps %d\n", sv_client->cl_maxfps, rate));
-			SV_AddMessage (sv_client, true);
-			// "rate" affects downloading too so raise that as well (but not for "main" as it may change user's config if they quit mid-download)
-			if (sv_client->rate < 33334 && Cvar_VariableString ("clientdir")[0])
-			{
-				MSG_BeginWriting (svc_stufftext);
-				MSG_WriteString ("set rate 33334\n");
-				SV_AddMessage (sv_client, true);
-			}
+				MSG_WriteString(va("set kpded2_fps %d\nset cl_maxfps %d\n", sv_client->cl_maxfps, rate));
+			SV_AddMessage(sv_client, true);
 		}
 		return;
 	}
@@ -2610,12 +2589,12 @@ static void SV_CvarResult_f (void)
 		int cl_maxfps = atoi(result);
 		if (cl_maxfps)
 		{
-			MSG_BeginWriting (svc_stufftext);
+			MSG_BeginWriting(svc_stufftext);
 			if (cl_maxfps < 0)
-				MSG_WriteString (va("set cl_maxfps %d\nset gl_swapinterval 1\nset kpded2_fps \"\"\n", -cl_maxfps));
+				MSG_WriteString(va("set cl_maxfps %d\nset gl_swapinterval 1\nset kpded2_fps \"\"\n", -cl_maxfps));
 			else
-				MSG_WriteString (va("set cl_maxfps %d\nset kpded2_fps \"\"\n", cl_maxfps));
-			SV_AddMessage (sv_client, true);
+				MSG_WriteString(va("set cl_maxfps %d\nset kpded2_fps \"\"\n", cl_maxfps));
+			SV_AddMessage(sv_client, true);
 		}
 		return;
 	}
@@ -2724,7 +2703,7 @@ static void SV_Lag_f (void)
 	client_t	*cl;
 	const char	*substring;
 	int			avg_ping, min_ping, max_ping, count, j;
-	int			cdelay, cdelaytime, sdelay, sdelay2, sdelaytime;
+	int			delay, delay2, delaytime;
 
 	if (Cmd_Argc() == 1)
 	{
@@ -2793,38 +2772,6 @@ static void SV_Lag_f (void)
 	if (count)
 		avg_ping /= count;
 
-	// MH: get max client delay
-	cdelaytime = cdelay = 0;
-	for (j = 0; j < 20; j++)
-	{
-		int d = cl->cmd_delays[(cl->cmd_delayindex - j + 20) % 20];
-		if (cdelay < d)
-		{
-			cdelay = d;
-			cdelaytime = j;
-		}
-	}
-	if (cdelay)
-		cdelaytime += sv.time / 1000 - cl->cmd_delayindex;
-
-	// MH: get max server frame delay in last 3s and 30s
-	sdelaytime = sdelay2 = sdelay = 0;
-	for (j = 0; j < 30; j++)
-	{
-#if KINGPIN
-		int d = sv.frame_delays[(sv.framenum / 10 - j + 30) % 30];
-#else
-		int d = sv.frame_delays[(sv.framenum / sv_fps->intvalue - j + 30) % 30];
-#endif
-		if (sdelay < d)
-		{
-			sdelay = d;
-			sdelaytime = j;
-			if (j < 3)
-				sdelay2 = d;
-		}
-	}
-
 	SV_ClientPrintf(sv_client, PRINT_HIGH,
 		"Recent lag stats for %s:\n"
 		"Ping (min/avg/max)    : %d / %d / %d ms\n"
@@ -2836,13 +2783,38 @@ static void SV_Lag_f (void)
 		100 - cl->quality, // MH:
 		((float)cl->netchan.out_dropped / (float)cl->netchan.out_total) * 100,
 		((float)cl->netchan.in_dropped / (float)cl->netchan.in_total) * 100);
-	// MH: include client and server delay info
+
+	// MH: show max client delay
+	delaytime = delay = 0;
+	for (j = 0; j < 20; j++)
+	{
+		int d = cl->cmd_delays[(cl->cmd_delayindex - j + 20) % 20];
+		if (abs(delay) < abs(d))
+		{
+			delay = d;
+			delaytime = j + sv.time / 1000 - cl->cmd_delayindex;
+		}
+	}
 	SV_ClientPrintf(sv_client, PRINT_HIGH,
-		cdelaytime >= 3 ? "Client delay (max)    : %d ms (%ds ago)\n" : "Client delay (max)    : %d ms\n",
-		cdelay, cdelaytime);
+		delaytime >= 3 ? "Client delay (max)    : %d%s ms (%ds ago)\n" : "Client delay (max)    : %d%s ms\n",
+		abs(delay), delay < 0 ? "+" : "", delaytime);
+
+	// MH: show max server frame delay in last 3s and 30s
+	delaytime = delay2 = delay = 0;
+	for (j = 0; j < 30; j++)
+	{
+		int d = sv.frame_delays[(sv.framenum / sv_fps->intvalue - j + 30) % 30];
+		if (delay < d)
+		{
+			delay = d;
+			delaytime = j;
+			if (j < 3)
+				delay2 = d;
+		}
+	}
 	SV_ClientPrintf(sv_client, PRINT_HIGH,
-		sdelay > sdelay2 ? "Server delay (max)    : %d - %d ms (%ds ago)\n" : "Server delay (max)    : %d ms\n",
-		sdelay2, sdelay, sdelaytime);
+		delay > delay2 ? "Server delay (max)    : %d - %d ms (%ds ago)\n" : "Server delay (max)    : %d ms\n",
+		delay2, delay, delaytime);
 }
 
 static void SV_PacketDup_f (void)
@@ -2863,27 +2835,66 @@ static void SV_PacketDup_f (void)
 		return;
 	}
 
-
 	sv_client->netchan.packetdup = i;
 	SV_ClientPrintf (sv_client, PRINT_HIGH, "Duplicate packets now set to %d.\n", i);
 }
 
-#if KINGPIN
-static void SV_Patched_f (void)
+// MH: set client's update rate
+void SetClientUpdateRate(client_t *cl, int fps)
 {
-	const char *cmd = Cmd_Argv(1);
-	if (!strcmp(cmd, "cmp"))
+	if (fps <= 0 || fps >= sv_fps->intvalue)
+		fps = sv_fps->intvalue;
+	else
 	{
-		// MH: client is enabling/disabling compression
-		const char *v = Cmd_Argv(2);
-		if (v[0])
+		// make sure it's a factor of the server's rate and a multiple of 10
+		int d, v;
+		for (d = 2;; d++)
 		{
-			sv_client->compress = atoi(v);
-			return;
+			v = sv_fps->intvalue / d;
+			if (v <= 10)
+			{
+				fps = 10;
+				break;
+			}
+			if (v <= fps && !(v % 10))
+			{
+				fps = v;
+				break;
+			}
 		}
 	}
-	Com_Printf ("SV_Patched_f unexpected from %s, assuming not patched\n", LOG_SERVER|LOG_NOTICE, sv_client->name);
-	sv_client->patched = 0;
+	cl->settings[CLSET_FPS] = fps;
+	cl->framediv = sv_fps->intvalue / fps;
+
+#if KINGPIN
+	cl->edict->client->framerate = fps;
+	MSG_BeginWriting(svc_stufftext);
+	MSG_WriteString(va("\177p upd %d\n", fps));
+	SV_AddMessage(cl, true);
+#else
+	MSG_BeginWriting(svc_setting);
+	MSG_WriteLong(SVSET_FPS);
+	MSG_WriteLong(fps);
+	SV_AddMessage(cl, true);
+#endif
+}
+
+#if KINGPIN
+// MH: handle messages from patched/custom clients
+static void SV_Patched_f (void)
+{
+	const char *cmd;
+
+	cmd = Cmd_Argv(1);
+	if (!strcmp(cmd, "cmp"))
+	{
+		sv_client->compress = atoi(Cmd_Argv(2));
+	}
+	else if (!strcmp(cmd, "upd"))
+	{
+		if (svs.game_features & GMF_VARIABLE_FPS)
+			SetClientUpdateRate(sv_client, atoi(Cmd_Argv(2)));
+	}
 }
 #endif
 
@@ -2908,9 +2919,7 @@ static ucmd_t ucmds[] =
 	// issued by hand at client consoles	
 	{"info", SV_ShowServerinfo_f},
 
-#if !KINGPIN
 	{"sinfo", SV_ClientServerinfo_f},
-#endif
 	{"\177c", SV_CvarResult_f},
 	{"\177n", Q_NullFunc},
 #if KINGPIN
@@ -2920,7 +2929,7 @@ static ucmd_t ucmds[] =
 	{"nogamedata", SV_NoGameData_f},
 	{"lag", SV_Lag_f},
 	{"packetdup", SV_PacketDup_f},
-	
+
 	{"download", SV_BeginDownload_f},
 #if KINGPIN
 	{"download5", SV_BeginDownload_f},
@@ -3225,16 +3234,29 @@ static void SV_ClientThink (client_t *cl, usercmd_t *cmd)
 
 #if KINGPIN
 	// MH: check if the patch skipped a packet and remove it from PL counter
-	if (cl->patched && (cmd->buttons & 64) && cl->netchan.in_dropped)
+	if (cl->patched >= 3 && cl->patched < 9 && (cmd->buttons & 64) && cl->netchan.in_dropped)
 		cl->netchan.in_dropped--;
 #endif
 
+	// MH: update client's time for antilag
+	cl->antilag_time += cmd->msec;
+	if (cl->lastframe > 0)
+	{
+		int frametime = (cl->lastframe - sv.randomframe) * cl->framediv * (1000 / sv_fps->intvalue);
+		if (cl->antilag_time > frametime)
+			cl->antilag_time = frametime;
+	}
+
+	// MH: limit excess movement time to 10ms if enforced to prevent speed cheating and warping
+	if (cl->commandMsec - cmd->msec < -10 && sv_enforcetime->intvalue)
+	{
+		if (cl->commandMsec < -10)
+			cl->commandMsec = -10;
+		cmd->msec = cl->commandMsec + 10;
+		if (!cmd->msec && !(cmd->buttons & BUTTON_ATTACK))
+			return;
+	}
 	cl->commandMsec -= cmd->msec;
-
-	cl->totalMsecUsed += cmd->msec;
-
-	if (cl->commandMsec < 0 && sv_enforcetime->intvalue)
-		return;
 
 	interpolate = false;
 
@@ -3313,19 +3335,9 @@ static void SV_SetClientSetting (client_t *cl)
 			break;
 
 		case CLSET_FPS:
-			if (value > sv_fps->intvalue)
-				value = sv_fps->intvalue;
-
-			if (value == 0)
-				value = sv_fps->intvalue;
-
-			//confirm to client
-			MSG_BeginWriting (svc_setting);
-			MSG_WriteLong (SVSET_FPS);
-			MSG_WriteLong (value);
-			SV_AddMessage (cl, true);
-			break;
-
+			// MH: check and apply the requested value
+			SetClientUpdateRate(cl, value);
+			return;
 	}
 
 	cl->settings[setting] = value;
@@ -3450,13 +3462,9 @@ static void SV_CalcPing (client_t *cl)
 {
 	int			j;
 	int			total, count;
-#if !KINGPIN
 	int			best;
-#endif
 
-#if !KINGPIN
 	if (sv_calcpings_method->intvalue == 1)
-#endif
 	{
 		total = 0;
 		count = 0;
@@ -3473,7 +3481,6 @@ static void SV_CalcPing (client_t *cl)
 		else
 			cl->ping = total / count;
 	}
-#if !KINGPIN
 	else if (sv_calcpings_method->intvalue == 2)
 	{
 		best = 9999;
@@ -3491,7 +3498,6 @@ static void SV_CalcPing (client_t *cl)
 	{
 		cl->ping = 0;
 	}
-#endif
 
 	// let the game dll know about the ping
 	cl->edict->client->ping = cl->ping;
@@ -3516,6 +3522,7 @@ void SV_ExecuteClientMessage (client_t *cl)
 	int			stringCmdCount;
 	qboolean	move_issued, interpolating;
 	int			lastframe;
+	int			cmd_msec;
 #if !KINGPIN
 	vec3_t		oldorigin;
 #endif
@@ -3671,74 +3678,102 @@ void SV_ExecuteClientMessage (client_t *cl)
 			}*/
 #endif
 
-			// MH: measure the connection's latency consistency (client->server)
-			if (cl->quality_last && cl->netchan.dropped < 3 && newcmd.msec < 200)
+			// MH: get the known command duration (not including unknown dropped packets)
+			cmd_msec = newcmd.msec;
+			if (cl->netchan.dropped)
 			{
-				int d = curtime - cl->quality_last - newcmd.msec;
-				if (cl->netchan.dropped)
+				cmd_msec += oldcmd.msec;
+				if (cl->netchan.dropped > 1)
+					cmd_msec += oldest.msec;
+			}
+
+			// MH: add elapsed time to command allowance
+			if (cl->lastcmd_time)
+			{
+				cl->commandMsec += curtime - cl->lastcmd_time;
+				// MH: limit warping
+				if (cl->commandMsec > 100 && !(cl->edict->svflags & SVF_NOCLIENT))
+					cl->commandMsec = 100;
+
+				// MH: use the difference between time elapsed and command duration as a connection quality measure
+				if (cl->netchan.dropped < 3 && newcmd.msec < 100)
 				{
-					if (oldcmd.msec >= 200)
-						goto skipquality;
-					d -= oldcmd.msec;
-					if (cl->netchan.dropped > 1)
+					int d = curtime - cl->lastcmd_time - cmd_msec;
+					if (d > 1)
+						cl->quality_acc += d;
+					else
 					{
-						if (oldest.msec >= 200)
-							goto skipquality;
-						d -= oldest.msec;
-					}
-				}
-#if KINGPIN
-				cl->currentping += d;
-#endif
-				if (d > 1)
-					cl->quality_acc += d;
-				else
-				{
-					if (cl->quality_acc)
-					{
-						d = cl->quality_acc;
-						cl->quality_acc = 0;
-					}
-					if (d >= -1)
-					{
-						d += (d >> 1) - 1;
-						if (d < 0)
-							d = 0;
-						if (d > 100)
-							d = 100;
-						if (d > cl->quality)
-							cl->quality += (d - cl->quality) * 0.075f;
-						else
+						if (cl->quality_acc)
 						{
-							cl->quality += (d - cl->quality) * 0.00004f * (newcmd.msec + oldcmd.msec + oldest.msec);
-							if (cl->quality < 0.1)
-								cl->quality = 0;
+							d = cl->quality_acc;
+							cl->quality_acc = 0;
+						}
+						if (d >= -1)
+						{
+							d += (d >> 1) - 1;
+							if (d < 0)
+								d = 0;
+							if (d > 100)
+								d = 100;
+							if (d > cl->quality)
+								cl->quality += (d - cl->quality) * 0.075f;
+							else
+							{
+								cl->quality += (d - cl->quality) * 0.00004f * (newcmd.msec + oldcmd.msec + oldest.msec);
+								if (cl->quality < 0.1)
+									cl->quality = 0;
+							}
 						}
 					}
 				}
 			}
-skipquality:
-			cl->quality_last = curtime;
+			else
+			{
+				cl->quality_acc = cl->antilag_time = 0;
+				cl->commandMsec = cmd_msec;
+			}
+			cl->lastcmd_time = curtime;
 
 			// MH: latency checking moved from before to after checks above
 			if (lastframe != cl->lastframe)
 			{
+				int framenum, ping, time;
+
 				cl->lastframe = lastframe;
 
-				if (cl->lastframe > 0)
+				// MH: check if lastframe is too high (possibly from cl_updaterate change)
+				framenum = sv.randomframe + sv.framenum / cl->framediv;
+				if (cl->lastframe > 0 && cl->lastframe <= framenum)
 				{
-#if KINGPIN
-					// MH: retain current ping for more accurate antilag processing
-					cl->currentping =
-#endif
-					cl->frame_latency[cl->lastframe&(LATENCY_COUNTS-1)] = 
-						curtime - cl->frames[cl->lastframe & UPDATE_MASK].senttime; // MH: using wall clock (not server time)
-
-					//if (cl->fps)
-					//	cl->frame_latency[cl->lastframe&(LATENCY_COUNTS-1)] -= 1000 / (cl->fps * 2);
+					// MH: check if lastframe is too old for ping measurement
+					if (framenum - cl->lastframe >= UPDATE_BACKUP)
+					{
+//						ping = (framenum - cl->lastframe) * (1000 / cl->settings[CLSET_FPS]);
+						ping = UPDATE_BACKUP * (1000 / cl->settings[CLSET_FPS]);
+						// MH: reduce client's update rate if it's preventing delta compression
+						if (++cl->oldframes >= 20 && cl->settings[CLSET_FPS] > 10)
+						{
+							SetClientUpdateRate(sv_client, cl->settings[CLSET_FPS] - 1);
+							cl->oldframes = 0;
+						}
+					}
+					else
+					{
+						ping = curtime - cl->frames[cl->lastframe & UPDATE_MASK].senttime; // MH: using wall clock (not server time)
+						cl->oldframes = 0;
+					}
+					cl->frame_latency[cl->lastframe & (LATENCY_COUNTS - 1)] = ping;
 
 					// MH: update client's ping
 					SV_CalcPing(cl);
+
+					// MH: update client's time for antilag
+					if (cl->netchan.dropped < 3 || cmd_msec >= cl->commandMsec)
+					{
+						time = (cl->lastframe - sv.randomframe - 1) * cl->framediv * (1000 / sv_fps->intvalue) - cmd_msec;
+						if (cl->antilag_time < time)
+							cl->antilag_time = time;
+					}
 				}
 			}
 
@@ -3755,8 +3790,16 @@ skipquality:
 			// MH: enable using acks to measure packet loss
 			cl->netchan.countacks = true;
 
+			// MH: check for an instant packet
+			if (newcmd.msec < oldcmd.msec && ((newcmd.buttons & ~oldcmd.buttons) & (BUTTON_ATTACK | BUTTON_USE)))
+			{
+				cl->instantpackets++;
+				cl->cmd_lastinstant = cl->netchan.incoming_sequence;
+			}
 			// MH: measure client delays (when not idle)
-			if (newcmd.forwardmove|newcmd.sidemove|newcmd.upmove)
+			else if (newcmd.forwardmove | newcmd.sidemove | newcmd.upmove
+				&& oldcmd.forwardmove | oldcmd.sidemove | oldcmd.upmove
+				&& cl->netchan.incoming_sequence > cl->cmd_lastinstant + 2) // ignore instant packets
 			{
 				int d = newcmd.msec - (oldcmd.msec <= oldest.msec ? oldcmd.msec : oldest.msec);
 				int i = sv.time / 1000;
@@ -3773,82 +3816,41 @@ skipquality:
 						cl->cmd_delays[cl->cmd_delayindex % 20] = 0;
 					}
 				}
-				if (cl->cmd_delays[i % 20] < d)
-					cl->cmd_delays[i % 20] = d;
+				if (abs(cl->cmd_delays[i % 20]) < d)
+					cl->cmd_delays[i % 20] = newcmd.msec < 100 ? d : -d; // msec>=100 may be capped and delay may actually be longer (mark as negative)
+
+				// MH: retain shortest duration for minimum PPS checks
+				if (!cl->minpacket || cl->minpacket > newcmd.msec)
+					cl->minpacket = newcmd.msec;
 			}
 
 			if (!sv_paused->intvalue)
 			{
-#if KINGPIN
-				// MH: pass the current ping to the game dll for antilag processing
-				if (cl->currentping > 0)
-					cl->edict->client->ping = cl->currentping;
-#endif
-
 				net_drop = cl->netchan.dropped;
 
-				//r1: server configurable command backup limit
-				if (net_drop > sv_max_netdrop->intvalue)
-					net_drop = sv_max_netdrop->intvalue; 
+				// MH: sv_max_netdrop removed
 
 				if (net_drop)
 				{
-#if KINGPIN
-					// MH: adjust ping for old commands (for antilag processing)
-					cl->edict->client->ping += newcmd.msec;
-					if (cl->netchan.dropped > 1)
-						cl->edict->client->ping += oldcmd.msec;
-#endif
-
-					//if predicting, limit the amount of time they can catch up for
-					if (sv_predict_on_lag->intvalue)
+					// MH: limit unknown command filling to available command time
+					if (net_drop > 2 && cl->commandMsec > cmd_msec)
 					{
-						if (net_drop > 2)
-							net_drop = 2;
-						if (oldest.msec > 25)
-							oldest.msec = 25;
-						if (oldcmd.msec > 25)
-							oldcmd.msec = 25;
-						if (newcmd.msec > 75)
-							newcmd.msec = 75;
-					}
-
-					// MH: use average of lastcmd + oldest for old command duration, and limit repeat to length of gap
-					if (net_drop > 2 && cl->initialRealTime)
-					{
-						int msec = (net_drop - 2) * (cl->lastcmd.msec + oldest.msec) / 2;
-						if (msec > (int)(curtime - cl->initialRealTime - cl->totalMsecUsed - newcmd.msec - oldcmd.msec - oldest.msec))
-							msec = (int)(curtime - cl->initialRealTime - cl->totalMsecUsed - newcmd.msec - oldcmd.msec - oldest.msec);
-						while (msec > 0)
-						{
-							cl->lastcmd.msec = (msec < 100 ? msec : 100);
-							msec -= cl->lastcmd.msec;
-							SV_ClientThink (cl, &cl->lastcmd);
-						}
+						int msec = (net_drop - 2) * cl->lastcmd.msec;
+						if (msec > cl->commandMsec - cmd_msec)
+							msec = cl->commandMsec - cmd_msec;
+						if (msec > 100)
+							msec = 100;
+						cl->lastcmd.msec = msec;
+						SV_ClientThink (cl, &cl->lastcmd);
 					}
 
 					if (net_drop > 1)
-					{
 						SV_ClientThink (cl, &oldest);
-#if KINGPIN
-						cl->edict->client->ping -= oldcmd.msec;
-#endif
-					}
 
 					if (net_drop > 0)
-					{
 						SV_ClientThink (cl, &oldcmd);
-#if KINGPIN
-						cl->edict->client->ping -= newcmd.msec;
-#endif
-					}
 				}
 				SV_ClientThink (cl, &newcmd);
-
-#if KINGPIN
-				// MH: restore average ping
-				cl->edict->client->ping = cl->ping;
-#endif
 			}
 
 			cl->lastcmd = newcmd;

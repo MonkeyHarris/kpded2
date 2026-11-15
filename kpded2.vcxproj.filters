@@ -102,6 +102,9 @@
     <ClCompile Include="qcommon\unzip.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="server\sv_antilag.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="game\game.h">

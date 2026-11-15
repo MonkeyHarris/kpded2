@@ -346,8 +346,14 @@ void NET_OpenIP (int flags)
 #ifndef NO_SERVER
 void NET_Sleep(int msec)
 {
-    struct timeval timeout;
+	// MH: use poll on Linux (stick with select on Windows because poll isn't available before Vista)
+#if __linux__
+	struct pollfd fdset[3];
+	int	nfds;
+#else
+	struct timeval timeout;
 	fd_set	fdset;
+#endif
 	extern cvar_t *dedicated;
 #if __linux__
 	extern qboolean stdin_active;
@@ -359,13 +365,30 @@ void NET_Sleep(int msec)
 
 	//Com_Printf ("NET_Sleep (%d)\n", LOG_GENERAL, msec);
 
-	FD_ZERO(&fdset);
-	FD_SET(ip_sockets[NS_SERVER], &fdset); // network socket
 #if __linux__
+	fdset[0].fd = ip_sockets[NS_SERVER]; // network socket
+	fdset[0].events = POLLIN;
+	nfds = 1;
+#if KINGPIN
+	// MH: include Gamespy request socket
+	if (ip_sockets[NS_SERVER_GS])
+	{
+		fdset[nfds].fd = ip_sockets[NS_SERVER_GS];
+		fdset[nfds].events = POLLIN;
+		nfds++;
+	}
+#endif
 	// MH: include stdin on Linux to avoid console input delays
 	if (stdin_active && !nostdin->intvalue)
-		FD_SET(0, &fdset);
-#endif
+	{
+		fdset[nfds].fd = 0;
+		fdset[nfds].events = POLLIN;
+		nfds++;
+	}
+	poll(fdset, nfds, msec);
+#else
+	FD_ZERO(&fdset);
+	FD_SET(ip_sockets[NS_SERVER], &fdset); // network socket
 #if KINGPIN
 	// MH: include Gamespy request socket
 	if (ip_sockets[NS_SERVER_GS])
@@ -373,12 +396,8 @@ void NET_Sleep(int msec)
 #endif
 	timeout.tv_sec = msec/1000;
 	timeout.tv_usec = (msec%1000)*1000;
-#if KINGPIN
-	if (ip_sockets[NS_SERVER_GS])
-		select ((int)((ip_sockets[NS_SERVER] > ip_sockets[NS_SERVER_GS] ? ip_sockets[NS_SERVER] : ip_sockets[NS_SERVER_GS])+1), &fdset, NULL, NULL, &timeout);
-	else
+	select (0, &fdset, NULL, NULL, &timeout); // MH: Windows ignores 1st param
 #endif
-		select ((int)(ip_sockets[NS_SERVER]+1), &fdset, NULL, NULL, &timeout);
 }
 #endif
 

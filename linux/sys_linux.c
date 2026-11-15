@@ -23,6 +23,7 @@
 #include <link.h>
 #include <sys/ucontext.h>
 #include <sys/resource.h>
+#include <poll.h>
 
 //for old headers
 #ifndef REG_EIP
@@ -124,8 +125,8 @@ void Sys_Printf (char *fmt, ...)
 	char		text[1024];
 	unsigned char		*p;
 
-    if (nostdout && nostdout->intvalue)
-        return;
+	if (nostdout && nostdout->intvalue)
+		return;
 
 	va_start (argptr,fmt);
 	vsprintf (text,fmt,argptr);
@@ -415,10 +416,9 @@ void floating_point_exception_handler(int whatever)
 
 char *Sys_ConsoleInput(void)
 {
-    static char text[1024];
-    int     len;
-	fd_set	fdset;
-    struct timeval timeout;
+	static char text[1024];
+	int     len;
+	struct pollfd fdset;
 
 	if (!dedicated || !dedicated->intvalue)
 		return NULL;
@@ -426,11 +426,10 @@ char *Sys_ConsoleInput(void)
 	if (!stdin_active || (nostdin && nostdin->intvalue))
 		return NULL;
 
-	FD_ZERO(&fdset);
-	FD_SET(0, &fdset); // stdin
-	timeout.tv_sec = 0;
-	timeout.tv_usec = 0;
-	if (select (1, &fdset, NULL, NULL, &timeout) < 1 || !FD_ISSET(0, &fdset))
+	// MH: use poll instead of select
+	fdset.fd = 0; // stdin
+	fdset.events = POLLIN;
+	if (poll(&fdset, 1, 0) < 1)
 		return NULL;
 
 	len = read (0, text, sizeof(text));

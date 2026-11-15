@@ -20,6 +20,8 @@ improvements, including the following:
 
 * Message buffering to prevent overflows.
 
+* Anti-lag processing.
+
 * Anti-wallhack processing.
 
 * Player country lookups using MaxMind GeoIP2 database.
@@ -36,11 +38,11 @@ improvements, including the following:
 
 Quick start settings
 ====================
-Here are some suggested settings to start with in your server config:
+Most settings are fine left at their default but here are some suggested
+customisations for your server config:
 
 set sv_bandwidth xxx    (replace 'xxx' with a value below your upstream speed)
-set sv_enforcetime_kick 4
-set sv_maxpps 120
+set sv_maxpps 90
 
 If you have a slow hard drive (not SSD), also enable download precaching:
 
@@ -94,14 +96,16 @@ clientdir
   value.
 
 con_filterlevel
-  Bitmask of message types to exclude from the console. Default 0.
+  Bitmask of message types to exclude from the console. Default 64.
     2: SERVER
     4: DEBUG
     8: WARNING
     16: ERROR
     32: GAME
+    64: CONNECT
     128: NAME
     256: DROP
+    512: KICK
     1024: EXPLOIT
     2048: DOWNLOAD
     4096: NOTICE
@@ -134,7 +138,7 @@ logfile_name
 
 logfile_filterlevel
   Bitmask of message types to exclude from the logfile. See con_filterlevel.
-  Default 0.
+  Default 64.
 
 lrcon_password
   Limited rcon password for use with lrcon commands. Default empty.
@@ -179,6 +183,21 @@ sv_allow_unconnected_cmds
 sv_allownodelta
   Allow clients to use cl_nodelta (disables delta state). Not using delta state
   results in much greater bandwidth usage. Default 0.
+
+sv_antilag
+  Anti-lag processing for instant hit weapons. Default 1.
+    0: Disabled
+    1: Enabled with 500ms limit
+    2+: Enabled with specified limit
+
+sv_antilagspec
+  Enable anti-lag processing for eyecam spectators. Default 0.
+
+sv_antiwallhack
+  Don't send entities that aren't visible to thwart wallhacks and other cheats. Default 1.
+    0: Disabled
+    1: Enabled on players
+    2: Enabled on all but bmodels
 
 sv_autoidle
   Suspend the game when the server is empty. Default 0.
@@ -238,11 +257,6 @@ sv_download_precache
   Pre-cache downloads to the system file cache before sending them to avoid I/O
   delays. Default 0.
 
-sv_enforcetime_kick
-  Kick clients that exceed this many seconds of time offset. Default 0.
-    0: Disabled
-    1+: Enabled (increase value to reduce false positives from lag)
-
 sv_enhanced_setplayer
   Allow use of partial names in the kick, dumpuser, etc commands. Default 0.
 
@@ -276,6 +290,9 @@ sv_format_string_hack
   Remove %% from user-supplied strings to mitigate format string
   vulnerabilities in the Game DLL. Default 0.
 
+sv_fps
+  FPS to run server at. Requires support in the Game DLL. Default 10.
+
 sv_gamedebug
   Show warnings and optionally cause breakpoints if the Game DLL does something
   in an incorrect or dangerous way. Useful for mod developers. Default 0.
@@ -308,9 +325,6 @@ sv_iplimit
 sv_locked
   Prevent new players from connecting. Default 0.
 
-sv_log_connectinfo
-  Log connecting client userinfo. Default 0.
-
 sv_mapdownload_denied_message
   Message to sent to clients when they are refused a map download.
   Default empty.
@@ -322,10 +336,6 @@ sv_max_download_size
   Maximum file size in bytes that a client may attempt to auto download.
   Default 0 (no limit).
 
-sv_max_netdrop
-  Maximum number of movements to replay from lagged clients. Lower this to
-  limit 'warping' effects. Default 20.
-
 sv_max_packetdup
   Maximum number of duplicate packets a client can request for when they have
   packet loss. Each duplicate causes the client to consume more bandwidth.
@@ -336,23 +346,9 @@ sv_maxpps
   setting) and kick if they persistently exceed it. 0 means no limit.
   Default 0.
 
-sv_minimize_memory
-  Minimize memory usage when the server is empty. Default 0.
-
 sv_minpps
   Minimum number of packets/sec a client is required to send before they are
   kicked. Default 0.
-
-sv_msecs
-  Milliseconds of movement to allow per client per 16 frames. You shouldn't
-  need to change this unless you know why. Default 1800.
-
-sv_nc_visibilitycheck
-  Attempt to calculate player visibility server-side to thwart wall-hacks and
-  other cheats. Default 0.
-
-sv_nc_clientsonly
-  Only apply sv_nc_visibilitycheck checking to other players. Default 1.
 
 sv_no_game_serverinfo
   Disallow the Game DLL to set serverinfo cvars (serverinfo shows up on server
@@ -368,10 +364,6 @@ sv_packetdup
 
 sv_pakdownload_message
   Message to send to clients when they commence a PAK download. Default empty.
-
-sv_predict_on_lag
-  Try to predict movement of lagged players to avoid frozen/warping players
-  (experimental). Default 0.
 
 sv_randomframe
   Randomize the server framenumber on starting to prevent clients from being
@@ -718,6 +710,9 @@ packetdup
   sv_max_packetdup.
     Syntax : packetdup [n]
 
+sinfo
+  Show server protocol settings (currently sv_fps and cl_updaterate).
+
 
 Client cursing disabling
 ========================
@@ -726,10 +721,6 @@ playing a mod that has cursing ability, and other clients won't hear any
 cursing sounds from them if they happen to try the cursing feature themself.
 This can also be enabled without parental control by adding "set nocurse 1" to
 the autoexec.cfg file.
-
-Besides not wanting to hear cursing sounds, another possible reason to do this
-is to avoid a possible stutter when a curse sound is first loaded from a slow
-hard drive (not SSD).
 
 
 Map override files

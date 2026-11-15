@@ -157,7 +157,7 @@ static qboolean CompareAttributes(char *path, char *name,
 	if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
 		return false;
 
-	sprintf(fn, "%s/%s", path, name);
+	Com_sprintf(fn, sizeof(fn), "%s/%s", path, name);
 	if (stat(fn, &st) == -1)
 		return false; // shouldn't happen
 
@@ -178,6 +178,12 @@ char *Sys_FindFirst (char *path, unsigned musthave, unsigned canhave)
 	if (fdir)
 		Sys_Error ("Sys_BeginFind without close");
 
+	if (strlen(path) >= sizeof(findbase))
+	{
+		Com_Printf("Sys_FindFirst: path too long, not searched: %s\n", LOG_WARNING, path);
+		return NULL;
+	}
+
 //	COM_FilePath (path, findbase);
 	strcpy(findbase, path);
 
@@ -197,7 +203,7 @@ char *Sys_FindFirst (char *path, unsigned musthave, unsigned canhave)
 //			if (*findpattern)
 //				printf("%s matched %s\n", findpattern, d->d_name);
 			if (CompareAttributes(findbase, d->d_name, musthave, canhave)) {
-				sprintf (findpath, "%s/%s", findbase, d->d_name);
+				Com_sprintf(findpath, sizeof(findpath), "%s/%s", findbase, d->d_name);
 				return findpath;
 			}
 		}
@@ -216,7 +222,7 @@ char *Sys_FindNext (unsigned musthave, unsigned canhave)
 //			if (*findpattern)
 //				printf("%s matched %s\n", findpattern, d->d_name);
 			if (CompareAttributes(findbase, d->d_name, musthave, canhave)) {
-				sprintf (findpath, "%s/%s", findbase, d->d_name);
+				Com_sprintf(findpath, sizeof(findpath), "%s/%s", findbase, d->d_name);
 				return findpath;
 			}
 		}
