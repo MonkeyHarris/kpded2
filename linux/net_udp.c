@@ -498,4 +498,10 @@ char *NET_ErrorString (void)
 	return strerror (code);
 }
 
+/* No-op stub until Linux self-pipe NET_InterruptSleep() lands in PR 7 */
+void NET_InterruptSleep (void)
+{
+}
+
+
 
