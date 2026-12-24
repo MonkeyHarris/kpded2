@@ -182,7 +182,7 @@ typedef struct
 	vec3_t	mins;
 	vec3_t	maxs;
 } antilag_state_t;
-#define NUM_ANTILAG_HISTORY 20
+#define NUM_ANTILAG_HISTORY 128
 
 #if KINGPIN
 // MH: compressed/cached download
@@ -960,3 +960,5 @@ extern cvar_t	*g_features;
 
 // MH: game supports variable server FPS (sv_fps) and wants framerate gclient_s field
 #define GMF_VARIABLE_FPS	0x800
+
+#include "sv_perf.h"
