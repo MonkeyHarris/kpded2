@@ -199,6 +199,16 @@ typedef struct download_t
 	int refc;
 	int fd;
 	intptr_t thread;
+
+	/* security fields */
+	struct download_t *qnext;
+	volatile int cancel;
+	volatile int state;			/* 0=pending, 1=running, 2=done, 3=failed */
+	int comp_level;
+	int alloc_size;
+	qboolean shrunk;
+	qboolean evict_pending;
+	uint32 last_used;
 } download_t;
 #endif
 
@@ -338,14 +348,14 @@ typedef struct client_s
 
 	pmovestatus_t	current_move;
 
-	// MH: client-private entity information
-	struct
+	// MH: client-private entity information (deferred heap alloc in SV_New_f)
+	struct cl_entity_state_s
 	{
 		byte		event;				// event to be sent in next frame
 		byte		muzzleflash;		// muzzleflash to be sent in next frame
 		byte		hidden;				// hidden by sv_antiwallhack: 1=model removed, 2=entity removed
 		vec3_t		hidden_origin;		// hidden origin
-	} entity_state[MAX_EDICTS];
+	} *entity_state;
 
 	// MH: entities hidden by sv_antiwallhack
 #define MAX_HIDDEN_ENTITIES 32
@@ -394,6 +404,35 @@ typedef struct client_s
 	int				antilag_head;
 	antilag_state_t antilag_history[NUM_ANTILAG_HISTORY];
 	antilag_state_t antilag_saved;
+
+	/* security fields */
+#if KINGPIN
+	char			last_checked_skin[MAX_QPATH];
+	char			last_checked_skin_result[MAX_QPATH];
+#endif
+	char			pending_userinfo[MAX_INFO_STRING];
+	qboolean		has_pending_userinfo;
+	uint32			userinfo_tokens;
+	uint32			userinfo_last_ms;
+	uint32			download_last_progress;
+	uint32			state_time;
+	int				tracked_spawncount;
+	serverclient_state_t tracked_state;
+	qboolean		verified;
+	qboolean		nonce_verified;
+	qboolean		client_connect_resent;
+	qboolean		show_connect_pending;
+	char			connect_country[32];
+	char			handshake_nonce[16];
+	uint32			unverified_pkt_tokens;
+	uint32			unverified_pkt_last_ms;
+	uint32			ctrl_cmd_tokens;
+	uint32			ctrl_cmd_last_ms;
+	uint32			str_cmd_tokens;
+	uint32			str_cmd_last_ms;
+	uint32			chat_tokens;
+	uint32			chat_last_ms;
+	uint32			chat_warn_last_ms;
 } client_t;
 
 // a client can leave the server in one of four ways:
@@ -541,6 +580,7 @@ extern	cvar_t		*sv_badcvarcheck;
 extern	cvar_t		*sv_rcon_showoutput;
 
 extern	client_t	*sv_client;
+extern	client_t	*sv_thinking_client;
 extern	edict_t		*sv_player;
 
 extern	cvar_t		*sv_enhanced_setplayer;
@@ -607,6 +647,10 @@ extern cvar_t	*sv_bandwidth;
 
 // MH: underwater sound
 extern cvar_t	*sv_underwater_sound;
+
+/* security cvars */
+extern cvar_t	*sv_download_cache_maxmb;
+extern cvar_t	*sv_download_maxrate;
 #endif
 
 //===========================================================
@@ -751,9 +795,11 @@ void SV_CloseDownload(client_t *cl);
 
 #if KINGPIN
 qboolean CheckCachedDownload(download_t *download);
-void ClearCachedDownloads();
+void ClearCachedDownloads(void);
+void SV_ReapDownloadCache(void);
+void SV_ShutdownDownloadCache(void);
 void PushDownload (client_t *cl, qboolean start);
-int GetDownloadRate();
+int GetDownloadRate(void);
 #endif
 
 //
@@ -860,6 +906,11 @@ struct blackhole_s
 	int				method;
 	char			reason[128];
 	ratelimit_t		ratelimit;
+
+	/* security fields */
+	qboolean		is_auto;
+	uint32			expire_time;
+	uint32			last_hit;
 };
 
 typedef struct netblock_s netblock_t;
@@ -960,3 +1011,5 @@ extern cvar_t	*g_features;
 
 // MH: game supports variable server FPS (sv_fps) and wants framerate gclient_s field
 #define GMF_VARIABLE_FPS	0x800
+
+#include "sv_security.h"

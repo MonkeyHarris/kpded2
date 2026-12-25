@@ -817,7 +817,7 @@ static void SV_DumpEnts_f(void)
 		return;
 	}
 
-	if (strstr(Cmd_Argv(1), ".."))
+	if (!SV_IsSafeRelPath(Cmd_Argv(1), false))
 	{
 		Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 		return;
@@ -1292,15 +1292,33 @@ static void SV_AddUserinfoBan_f (void)
 
 static void SV_ListHoles_f (void)
 {
-	blackhole_t *hole = &blackholes;
+	blackhole_t *prev = &blackholes;
+	blackhole_t *hole;
 
 	Com_Printf ("Current blackholes:\n", LOG_GENERAL);
 
-	while (hole->next)
+	while ((hole = prev->next) != NULL)
 	{
-		hole = hole->next;
-		Com_Printf(hole->method == BLACKHOLE_SILENT && hole->reason[0] ? "%s (%s)\n" : "%s\n", LOG_GENERAL,
-			IPMaskToString(hole->ip, hole->mask), hole->reason);
+		if (hole->is_auto && hole->expire_time && (int)(curtime - hole->expire_time) >= 0)
+		{
+			prev->next = hole->next;
+			Z_Free (hole);
+			continue;
+		}
+		if (hole->is_auto && hole->expire_time)
+		{
+			uint32 rem = (hole->expire_time - curtime + 999u) / 1000u;
+			if (hole->method == BLACKHOLE_SILENT && hole->reason[0])
+				Com_Printf ("%s (%s) [auto, %us left]\n", LOG_GENERAL, IPMaskToString (hole->ip, hole->mask), hole->reason, rem);
+			else
+				Com_Printf ("%s [auto, %us left]\n", LOG_GENERAL, IPMaskToString (hole->ip, hole->mask), rem);
+		}
+		else
+		{
+			Com_Printf (hole->method == BLACKHOLE_SILENT && hole->reason[0] ? "%s (%s)\n" : "%s\n", LOG_GENERAL,
+				IPMaskToString (hole->ip, hole->mask), hole->reason);
+		}
+		prev = hole;
 	}
 }
 
@@ -2474,10 +2492,8 @@ static void SV_Broadcast_f(void)
 	if (Cmd_Argc () < 2)
 		return;
 
-	strcpy (text, "server: ");
 	p = StripQuotes(Cmd_Args());
-
-	strcat(text, p);
+	Com_sprintf (text, sizeof(text), "server: %s", p);
 
 	for (j = 0, client = svs.clients; j < maxclients->intvalue; j++, client++)
 	{
@@ -2596,7 +2612,7 @@ static void SV_ServerRecord_f (void)
 		return;
 	}
 
-	if (strstr (Cmd_Argv(1), "..") || strchr (Cmd_Argv(1), '/') || strchr (Cmd_Argv(1), '\\') )
+	if (!SV_IsSafeRelPath (Cmd_Argv(1), false))
 	{
 		Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 		return;
@@ -2651,6 +2667,7 @@ static void SV_ServerRecord_f (void)
 			if (buf.cursize + 67 >= buf.maxsize) {
 				Com_Printf ("not enough buffer space available.\n", LOG_GENERAL);
 				fclose (svs.demofile);
+				svs.demofile = NULL;
 				return;
 			}
 		}
@@ -2858,6 +2875,7 @@ void SV_WriteClientDemoServerData (client_t *cl)
 
 	// baselines
 	memset (&nullstate, 0, sizeof(nullstate));
+	if (cl->lastlines)
 	for (i=0; i<MAX_EDICTS ; i++)
 	{
 		ent = &cl->lastlines[i];
@@ -2991,7 +3009,7 @@ void SV_ClientRecord_f (void)
 	}
 	else
 	{
-		if (strstr(Cmd_Argv(2), ".."))
+		if (!SV_IsSafeRelPath(Cmd_Argv(2), false))
 		{
 			Com_Printf ("Illegal filename.\n", LOG_GENERAL);
 			return;
