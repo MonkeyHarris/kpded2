@@ -23,10 +23,12 @@
 #include <link.h>
 #include <sys/ucontext.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
 #include <poll.h>
+#include <time.h>
 
 //for old headers
-#ifndef REG_EIP
+#if defined(__i386__) && !defined(REG_EIP)
 #ifndef EIP
 #define EIP 12 //aiee
 #endif
@@ -97,7 +99,10 @@ int Sys_FileLength (const char *path)
 	if (stat (path, &st) || (st.st_mode & S_IFDIR))
 		return -1;
 
-	return st.st_size;
+	if (st.st_size < 0 || st.st_size > INT_MAX)
+		return -1;
+
+	return (int)st.st_size;
 }
 
 void Sys_getrusage_f (void)
@@ -154,21 +159,55 @@ void Sys_Quit (void)
 	exit(0);
 }
 
+static volatile sig_atomic_t sys_kill_signal = 0;
+
+int64 Sys_Microseconds (void)
+{
+	static struct timespec	base_tp;
+	static qboolean			initialized = false;
+	struct timespec			tp;
+	int64					sec, nsec;
+
+	clock_gettime (CLOCK_MONOTONIC, &tp);
+	if (!initialized)
+	{
+		base_tp = tp;
+		initialized = true;
+	}
+
+	sec = (int64)(tp.tv_sec - base_tp.tv_sec);
+	nsec = (int64)(tp.tv_nsec - base_tp.tv_nsec);
+	return 1000000LL + sec * 1000000LL + nsec / 1000LL;
+}
+
+void Sys_SetIdleTimerMode (qboolean idle)
+{
+#ifdef PR_SET_TIMERSLACK
+	static int last_mode = -1;
+	int mode = idle ? 1 : 0;
+	if (mode == last_mode)
+		return;
+	last_mode = mode;
+	prctl (PR_SET_TIMERSLACK, idle ? 50000000UL : 50000UL, 0, 0, 0);
+#else
+	(void)idle;
+#endif
+}
+
 void Sys_KillServer (int sig)
 {
-	signal (SIGTERM, SIG_DFL);
-	signal (SIGINT, SIG_DFL);
-
-	Com_Printf ("Got sig %d, shutting down.\n", LOG_SERVER|LOG_NOTICE, sig);
-	Cmd_TokenizeString (va("Exiting on signal %d\n", sig), 0);
-	Com_Quit();
+	if (sys_kill_signal)
+		_exit (128 + (sig & 0x7f));
+	sys_kill_signal = sig;
+	NET_InterruptSleep (); /* async-signal-safe pipe write */
 }
 
 // MH: handle SIGHUP for log rotation
 void Sys_RestartLog(int sig)
 {
-	extern qboolean logfile_restart;
-	logfile_restart = true;
+	extern volatile int logfile_restart;
+	(void)sig;
+	logfile_restart = 1;
 }
 
 #if R1RELEASE == 3
@@ -189,9 +228,9 @@ static int dlcallback (struct dl_phdr_info *info, size_t size, void *data)
 
 	//this is terrible.
 #if __WORDSIZE == 64
-	fprintf (stderr, "[0x%lux-0x%lux] %s\n", info->dlpi_addr, info->dlpi_addr + end, info->dlpi_name);
+	fprintf (stderr, "[0x%lx-0x%lx] %s\n", (unsigned long)info->dlpi_addr, (unsigned long)(info->dlpi_addr + end), info->dlpi_name);
 #else
-	fprintf (stderr, "[0x%ux-0x%ux] %s\n", info->dlpi_addr, info->dlpi_addr + end, info->dlpi_name);
+	fprintf (stderr, "[0x%x-0x%x] %s\n", (unsigned int)info->dlpi_addr, (unsigned int)(info->dlpi_addr + end), info->dlpi_name);
 #endif
 	return 0;
 }
@@ -201,10 +240,10 @@ static int dlcallback (struct dl_phdr_info *info, size_t size, void *data)
  * Adapted from http://www.delorie.com/gnu/docs/glibc/libc_665.html
  */
 #if !KINGPIN
-#ifdef __x86_64__
-void Sys_Backtrace (int sig)
-#else
+#ifdef __i386__
 void Sys_Backtrace (int sig, siginfo_t *siginfo, void *secret)
+#else
+void Sys_Backtrace (int sig)
 #endif
 {
 	void		*array[32];
@@ -212,7 +251,7 @@ void Sys_Backtrace (int sig, siginfo_t *siginfo, void *secret)
 	size_t		size;
 	size_t		i;
 	char		**strings;
-#ifndef __x86_64__
+#ifdef __i386__
 	ucontext_t 	*uc = (ucontext_t *)secret;
 #endif
 
@@ -238,8 +277,9 @@ void Sys_Backtrace (int sig, siginfo_t *siginfo, void *secret)
 
 	size = backtrace (array, sizeof(array)/sizeof(void*));
 
-#ifndef __x86_64__
-	array[1] = (void *) uc->uc_mcontext.gregs[REG_EIP];
+#ifdef __i386__
+	if (uc && size > 1)
+		array[1] = (void *) (uintptr_t) uc->uc_mcontext.gregs[REG_EIP];
 #endif
 	
 	strings = backtrace_symbols (array, size);
@@ -323,7 +363,7 @@ void Sys_Init(void)
 #endif
 #if !KINGPIN
   /* Install our signal handler */
-#ifndef __x86_64__
+#ifdef __i386__
 	struct sigaction sa;
 
 	if (sizeof(uint32) != 4)
@@ -347,15 +387,24 @@ void Sys_Init(void)
 	signal (SIGSEGV, Sys_Backtrace);
 #endif
 #endif
-	
-	signal (SIGTERM, Sys_KillServer);
-	signal (SIGINT, Sys_KillServer);
+
+	{
+		struct sigaction kill_sa;
+		memset (&kill_sa, 0, sizeof(kill_sa));
+		kill_sa.sa_handler = Sys_KillServer;
+		sigemptyset (&kill_sa.sa_mask);
+		kill_sa.sa_flags = 0; /* interrupt poll/ppoll cleanly with EINTR */
+		sigaction (SIGTERM, &kill_sa, NULL);
+		sigaction (SIGINT, &kill_sa, NULL);
+	}
 
 	// MH: handle SIGHUP for log rotation
 	signal (SIGHUP, Sys_RestartLog);
 
-	//initialize timer base
+	//initialize timer base and active kernel timer slack (50 us)
 	Sys_Milliseconds ();
+	Sys_Microseconds ();
+	Sys_SetIdleTimerMode (false);
 }
 
 void Sys_Error (const char *error, ...)
@@ -596,7 +645,8 @@ char *Sys_GetClipboardData(void)
 
 int main (int argc, char **argv)
 {
-	unsigned int 	time, oldtime, newtime, spins;
+	unsigned int 	time, spins;
+	int64			old_us, now_us, delta_us, rem_us = 0;
 
 	// go back to real user for config loads
 	//saved_euid = geteuid();
@@ -623,14 +673,31 @@ int main (int argc, char **argv)
 //		printf ("Linux Quake -- Version %0.3f\n", LINUX_VERSION);
 	}
 
-    oldtime = Sys_Milliseconds ();
+    Sys_Milliseconds ();
+    old_us = Sys_Microseconds ();
     while (1)
     {
-		// find time spent rendering last frame
+		if (sys_kill_signal)
+		{
+			int sig = (int)sys_kill_signal;
+			signal (SIGTERM, SIG_DFL);
+			signal (SIGINT, SIG_DFL);
+			Com_Printf ("Got sig %d, shutting down.\n", LOG_SERVER|LOG_NOTICE, sig);
+			Cmd_TokenizeString (va("Exiting on signal %d\n", sig), 0);
+			Com_Quit();
+		}
+
+		// find time spent rendering last frame (preserving fractional microseconds)
 		if (dedicated->intvalue && sys_loopstyle->intvalue)
 		{
-			newtime = Sys_Milliseconds ();
-			time = newtime - oldtime;
+			Sys_Milliseconds ();
+			now_us = Sys_Microseconds ();
+			delta_us = (now_us - old_us) + rem_us;
+			if (delta_us < 0)
+				delta_us = 0;
+			time = (unsigned int)(delta_us / 1000LL);
+			rem_us = delta_us - (int64)time * 1000LL;
+			old_us = now_us;
 			spins = 0;
 		}
 		else
@@ -638,10 +705,14 @@ int main (int argc, char **argv)
 			spins = 0;
 			do
 			{
-				newtime = Sys_Milliseconds ();
-				time = newtime - oldtime;
+				Sys_Milliseconds ();
+				now_us = Sys_Microseconds ();
+				delta_us = (now_us - old_us) + rem_us;
+				time = delta_us > 0 ? (unsigned int)(delta_us / 1000LL) : 0;
 				spins++;
 			} while (time < 1);
+			rem_us = delta_us - (int64)time * 1000LL;
+			old_us = now_us;
 		}
 
 		if (spins > 500)
@@ -650,12 +721,12 @@ int main (int argc, char **argv)
 			goodspins++;
 
 #if KINGPIN
-		// MH: enforce 24-bit precision to match client
-		Sys_SetFPU ();
+		// MH: enforce 24-bit precision to match client (only reload FPU CW if drifted)
+		if (Sys_GetFPUStatus () & ((3 << 8) | (3 << 10)))
+			Sys_SetFPU ();
 #endif
 
 		Qcommon_Frame (time);
-		oldtime = newtime;
     }
 
 }
@@ -746,32 +817,48 @@ typedef struct
 static void *ThreadPriorityWrapper(void *param)
 {
 	threadparam *tp = param;
+	void *ret;
 	int tid = syscall(SYS_gettid);
 	int p = getpriority(PRIO_PROCESS, tid);
 	setpriority(PRIO_PROCESS, tid, p - tp->priority);
-	tp->func(tp->param);
+	ret = tp->func(tp->param);
 	free(param);
+	return ret;
 }
 
 intptr_t Sys_StartThread(void *(*func)(void*), void *param, int priority)
 {
 	pthread_t t;
+	int rc;
 	if (priority)
 	{
 		threadparam *tp = malloc(sizeof(*tp));
+		if (!tp)
+			return 0;
 		tp->func = func;
 		tp->param = param;
 		tp->priority = priority;
-		pthread_create(&t, NULL, ThreadPriorityWrapper, tp);
+		rc = pthread_create(&t, NULL, ThreadPriorityWrapper, tp);
+		if (rc != 0)
+		{
+			free(tp);
+			return 0;
+		}
 	}
 	else
-		pthread_create(&t, NULL, func, param);
-	return t;
+	{
+		rc = pthread_create(&t, NULL, func, param);
+		if (rc != 0)
+			return 0;
+	}
+	return (intptr_t)t;
 }
 
 void Sys_WaitThread(intptr_t thread)
 {
 	void *r;
-	pthread_join(thread, &r);
+	if (!thread)
+		return;
+	pthread_join((pthread_t)thread, &r);
 }
 #endif

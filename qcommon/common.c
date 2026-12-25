@@ -70,7 +70,7 @@ static cvar_t	*logfile_filterlevel = &uninitialized_cvar;
 static cvar_t	*con_filterlevel = &uninitialized_cvar;
 
 // MH: reopen the logfile
-qboolean	logfile_restart;
+volatile int	logfile_restart;
 
 #ifndef DEDICATED_ONLY
 cvar_t	*showtrace;
@@ -81,6 +81,7 @@ cvar_t	*dedicated = &uninitialized_cvar;
 #endif
 
 cvar_t	*sys_loopstyle = &uninitialized_cvar;
+cvar_t	*sv_spin_us = &uninitialized_cvar;
 
 //r1: unload DLLs on crash?
 cvar_t	*dbg_unload = &uninitialized_cvar;
@@ -1634,6 +1635,8 @@ just cleared malloc with counters now...
 
 #define	Z_MAGIC			0x1d1d
 #define	Z_MAGIC_DEBUG	0x2d2d
+#define	Z_GAME_MAGIC	0x5A47414Du
+#define	Z_GAME_CANARY	0xFDFEFDFEu
 
 typedef struct zhead_s
 {
@@ -1644,16 +1647,24 @@ typedef struct zhead_s
 	void	*allocationLocation;
 } zhead_t;
 
-typedef struct z_memloc_s
+/*
+ * Intrusive doubly-linked header placed immediately before game-DLL allocations
+ * for O(1) Z_FreeGame and O(N) Z_FreeTagsGame without secondary mallocs.
+ * Sized to 32 bytes (32-bit) / 48 bytes (64-bit) to preserve 16-byte alignment.
+ */
+typedef struct z_gamehdr_s
 {
-	void				*address;
-	uint32				time;
-	uint32				size;
-	struct	z_memloc_s	*next;
+	struct z_gamehdr_s	*prev;
+	struct z_gamehdr_s	*next;
 	void				*allocationLocation;
-} z_memloc_t;
+	uintptr_t			_align_pad;
+	uint32				magic;
+	uint32				size;
+	uint32				time;
+	uint32				_size_pad;
+} z_gamehdr_t;
 
-static z_memloc_t	z_game_locations;
+static z_gamehdr_t	z_game_head;
 
 static zhead_t	z_chain = {0};
 
@@ -1713,7 +1724,7 @@ void EXPORT Z_FreeDebug (const void *ptr)
 	}
 
 	//we could segfault here if size is invalid :(
-	if (z->magic == Z_MAGIC_DEBUG && (*(byte **)&z)[z->size-1] != 0xCC)
+	if (z->magic == Z_MAGIC_DEBUG && ((byte *)z)[z->size-1] != 0xCC)
 	{
 		if (z_allowcorruption->intvalue)
 			Com_Printf ("Z_Free: buffer overrun detected in block sized %d (tagged as %d (%s)) from %s at %p allocated at %p", LOG_ERROR, z->size, z->tag, z->tag < TAGMALLOC_MAX_TAGS ? tagmalloc_tags[z->tag].name : "UNKNOWN TAG", free_from_game ? "GAME" : "EXECUTABLE", z, z->allocationLocation);
@@ -1826,6 +1837,9 @@ void Z_Verify (const char *format, ...)
 	int			i;
 	zhead_t		*z, *next;
 	char		string[1024];
+
+	if (!z_debug || !z_debug->intvalue)
+		return;
 	
 	va_start (argptr, format);
 	vsnprintf (string, sizeof(string)-1, format, argptr);
@@ -1852,7 +1866,7 @@ void Z_Verify (const char *format, ...)
 				}
 
 				//we could segfault here if size is invalid :(
-				if ((*(byte **)&z)[z->size-1] != 0xCC)
+				if (((byte *)z)[z->size-1] != 0xCC)
 				{
 					if (z_allowcorruption->intvalue)
 						Com_Printf ("Z_Verify: buffer overrun detected in block sized %d (tagged as %d (%s)) during '%s' at %p, allocated from %p", LOG_ERROR, z->size, z->tag, z->tag < TAGMALLOC_MAX_TAGS ? tagmalloc_tags[z->tag].name : "UNKNOWN TAG", string, z, z->allocationLocation);
@@ -1897,7 +1911,7 @@ RESTRICT void * EXPORT Z_TagMallocDebug (int size, int tag)
 
 	//memset (z, 0xCC, size);
 
-	(*(byte **)&z)[size-1] = 0xCC;
+	((byte *)z)[size-1] = 0xCC;
 
 	z_count++;
 
@@ -1994,9 +2008,9 @@ RESTRICT void * EXPORT Z_TagMallocRelease (int size, int tag)
 
 RESTRICT void * EXPORT Z_TagMallocGame (int size, int tag)
 {
-	z_memloc_t	*loc, *last, *newentry;
+	z_gamehdr_t	*hdr;
 	byte		*b;
-
+	uint32		canary = Z_GAME_CANARY;
 	void		*retAddr;
 
 #if defined _WIN32
@@ -2025,36 +2039,37 @@ RESTRICT void * EXPORT Z_TagMallocGame (int size, int tag)
 		}
 	}
 
-	b = Z_TagMalloc (size+4, tag);
+	hdr = (z_gamehdr_t *)Z_TagMalloc ((int)sizeof(z_gamehdr_t) + size + 4, tag);
+	b = (byte *)(hdr + 1);
 
 	memset (b, 0, size);
-	*(int *)(b + size) = 0xFDFEFDFE;
+	memcpy (b + size, &canary, sizeof(canary));
 
 	if (tag == TAG_LEVEL)
 		z_level_allocs++;
 	else if (tag == TAG_GAME)
 		z_game_allocs++;
 
-	loc = &z_game_locations;
-	last = loc->next;
-	newentry = malloc (sizeof(*loc));
-	if (!newentry)
-		Com_Error (ERR_DIE, "Z_TagMallocGame: Out of memory.");
+	hdr->magic = Z_GAME_MAGIC;
+	hdr->size = (uint32)size;
+	hdr->time = curtime;
+	hdr->allocationLocation = retAddr;
+	hdr->_align_pad = 0;
+	hdr->_size_pad = 0;
 
-	newentry->address = b;
-	newentry->size = size;
-	newentry->next = last;
-	newentry->time = curtime;
-	newentry->allocationLocation = retAddr;
-	loc->next = newentry;
+	/* O(1) intrusive circular doubly-linked insert */
+	hdr->next = z_game_head.next;
+	hdr->prev = &z_game_head;
+	z_game_head.next->prev = hdr;
+	z_game_head.next = hdr;
 
 	return (void *)b;
 }
 
 void EXPORT Z_FreeGame (void *buf)
 {
-	z_memloc_t	*loc, *last;
-
+	z_gamehdr_t	*hdr;
+	uint32		canary;
 	void		*retAddr;
 
 #if defined _WIN32
@@ -2066,67 +2081,78 @@ void EXPORT Z_FreeGame (void *buf)
 	retAddr = 0;
 #endif
 
-	loc = last = &z_game_locations;
-
-	while (loc->next)
+	if (!buf)
 	{
-		loc = loc->next;
-		if (buf == loc->address)
+		if (z_buggygame->intvalue)
 		{
-			if (*(int *)((byte *)buf + loc->size) != 0xFDFEFDFE)
-			{
-				Com_Printf ("Memory corruption detected within the Game DLL. Please contact the mod author and inform them that they are not managing dynamically allocated memory correctly.\n", LOG_GENERAL);
-				Com_Error (ERR_DIE, "Z_FreeGame: Game DLL corrupted a memory block of size %d at %p (allocated %u ms ago from code at %p), detected during free at %p", loc->size, loc->address, curtime - loc->time, loc->allocationLocation, retAddr);
-			}
-			free_from_game = true;
-			Z_Free (buf);
-			free_from_game = false;
-
-			last->next = loc->next;
-			free (loc);
+			Com_Printf ("ERROR: Game DLL tried to free NULL pointer from code at %p, ignored.\n", LOG_ERROR|LOG_SERVER|LOG_GAME, retAddr);
 			return;
 		}
-		last = loc;
+		Com_Printf ("Memory management problem detected within the Game DLL. Please contact the mod author and inform them that they are not managing dynamically allocated memory correctly.\n", LOG_GENERAL);
+		Com_Error (ERR_DIE, "Z_FreeGame: Game DLL tried to free NULL pointer from code at %p", retAddr);
 	}
 
-	if (z_buggygame->intvalue)
+	hdr = ((z_gamehdr_t *)buf) - 1;
+	if (hdr->magic != Z_GAME_MAGIC)
 	{
-		Com_Printf ("ERROR: Game DLL tried to free non-existent/freed memory at %p from code at %p, ignored.", LOG_ERROR|LOG_SERVER|LOG_GAME, buf, retAddr);
-	}
-	else
-	{
+		if (z_buggygame->intvalue)
+		{
+			Com_Printf ("ERROR: Game DLL tried to free non-existent/freed memory at %p from code at %p, ignored.", LOG_ERROR|LOG_SERVER|LOG_GAME, buf, retAddr);
+			return;
+		}
 		Com_Printf ("Memory management problem detected within the Game DLL. Please contact the mod author and inform them that they are not managing dynamically allocated memory correctly.\n", LOG_GENERAL);
 		Com_Error (ERR_DIE, "Z_FreeGame: Game DLL tried to free non-existent/freed memory at %p from code at %p", buf, retAddr);
 	}
+
+	memcpy (&canary, (byte *)buf + hdr->size, sizeof(canary));
+	if (canary != Z_GAME_CANARY)
+	{
+		Com_Printf ("Memory corruption detected within the Game DLL. Please contact the mod author and inform them that they are not managing dynamically allocated memory correctly.\n", LOG_GENERAL);
+		Com_Error (ERR_DIE, "Z_FreeGame: Game DLL corrupted a memory block of size %u at %p (allocated %u ms ago from code at %p), detected during free at %p", hdr->size, buf, curtime - hdr->time, hdr->allocationLocation, retAddr);
+	}
+
+	/* O(1) unlink */
+	hdr->prev->next = hdr->next;
+	hdr->next->prev = hdr->prev;
+	hdr->magic = 0;
+
+	free_from_game = true;
+	Z_Free (hdr);
+	free_from_game = false;
 }
 
 void EXPORT Z_FreeTagsGame (int tag)
 {
-	zhead_t	*z, *next;
+	z_gamehdr_t	*hdr, *next;
 
-	z_memloc_t	*loc, *last;
-
-	loc = last = &z_game_locations;
-
-	while (loc->next)
+	for (hdr = z_game_head.next; hdr != &z_game_head; hdr = next)
 	{
-		loc = loc->next;
+		byte *buf = (byte *)(hdr + 1);
+		zhead_t *z = ((zhead_t *)hdr) - 1;
+		uint32 canary;
 
-		if (*(int *)((byte *)loc->address + loc->size) != 0xFDFEFDFE)
+		next = hdr->next;
+
+		memcpy (&canary, buf + hdr->size, sizeof(canary));
+		if (canary != Z_GAME_CANARY)
 		{
 			Com_Printf ("Memory corruption detected within the Game DLL. Please contact the mod author and inform them that they are not managing dynamically allocated memory correctly.\n", LOG_GENERAL);
-			Com_Error (ERR_DIE, "Z_FreeTagsGame: Game DLL corrupted a memory block of size %d at %p (allocated %u ms ago from code at %p)", loc->size, loc->address, curtime - loc->time, loc->allocationLocation);
+			Com_Error (ERR_DIE, "Z_FreeTagsGame: Game DLL corrupted a memory block of size %u at %p (allocated %u ms ago from code at %p)", hdr->size, (void *)buf, curtime - hdr->time, hdr->allocationLocation);
+		}
+
+		if (z->tag == tag)
+		{
+			hdr->prev->next = hdr->next;
+			hdr->next->prev = hdr->prev;
+			hdr->magic = 0;
+
+			free_from_game = true;
+			Z_Free (hdr);
+			free_from_game = false;
 		}
 	}
 
-	for (z=z_chain.next ; z != &z_chain ; z=next)
-	{
-		next = z->next;
-		if (z->tag == tag)
-			Z_FreeGame ((void *)(z+1));
-	}
-
-	Z_Verify (va("Z_FreeTags %d (GAME): END", tag));
+	Z_Verify ("Z_FreeTags %d (GAME): END", tag);
 }
 
 
@@ -2424,33 +2450,38 @@ byte	COM_BlockSequenceCRCByte (byte *base, int length, int sequence)
 	if (sequence < 0)
 		Sys_Error("sequence < 0, this shouldn't happen\n");
 
-#if KINGPIN
-	p = chktbl + (((sequence/3)%162)*3+(sequence%3))*4;
-#else
-	p = chktbl + (sequence % (sizeof(chktbl) - 4));
-#endif
-
+	if (length < 0)
+		length = 0;
 	if (length > 60)
 		length = 60;
 	memcpy (chkb, base, length);
 
 #if KINGPIN
-	chkb[length] = p[0]^(sequence&0xff);
-	chkb[length+1] = p[1];
-	chkb[length+2] = p[2]^((sequence>>8)&0xff);
-	chkb[length+3] = p[3];
+	{
+		uint32 seq = (uint32)sequence;
+		uint32 sc = (uint32)sequence + (uint32)challenge;
 
-	p = chktbl + ((((sequence+challenge)/3)%162)*3+((sequence+challenge)%3))*4;
+		p = chktbl + (((seq / 3U) % 162U) * 3U + (seq % 3U)) * 4U;
 
-	chkb[length+4] = p[3]^(sequence&0xff);
-	chkb[length+5] = p[2]^(challenge&0xff);
-	chkb[length+6] = p[1]^((sequence>>8)&0xff);
-	chkb[length+7] = p[0]^((challenge>>7)&0xff);
+		chkb[length] = p[0]^(sequence&0xff);
+		chkb[length+1] = p[1];
+		chkb[length+2] = p[2]^((sequence>>8)&0xff);
+		chkb[length+3] = p[3];
 
-	length += 8;
+		p = chktbl + (((sc / 3U) % 162U) * 3U + (sc % 3U)) * 4U;
 
-	r = Com_BlockChecksum(chkb,length) & 0xff;
+		chkb[length+4] = p[3]^(sequence&0xff);
+		chkb[length+5] = p[2]^(challenge&0xff);
+		chkb[length+6] = p[1]^((sequence>>8)&0xff);
+		chkb[length+7] = p[0]^((challenge>>7)&0xff);
+
+		length += 8;
+
+		r = Com_BlockChecksum(chkb,length) & 0xff;
+	}
 #else
+	p = chktbl + ((uint32)sequence % (sizeof(chktbl) - 4));
+
 	chkb[length] = p[0];
 	chkb[length+1] = p[1];
 	chkb[length+2] = p[2];
@@ -2601,6 +2632,7 @@ void Qcommon_Init (int argc, char **argv)
 	Z_TagMalloc = Z_TagMallocRelease;
 
 	z_chain.next = z_chain.prev = &z_chain;
+	z_game_head.next = z_game_head.prev = &z_game_head;
 
 	uninitialized_cvar.string = "";
 
@@ -2688,6 +2720,8 @@ void Qcommon_Init (int argc, char **argv)
 #endif
 
 	sys_loopstyle = Cvar_Get ("sys_loopstyle", "1", 0);
+	sv_spin_us = Cvar_Get ("sv_spin_us", "0", 0);
+	sv_spin_us->help = "Optional busy-spin window (microseconds) before tick deadline. Default 0 (zero spin, VPS-friendly).\n";
 	
 	err_fatal = Cvar_Get ("err_fatal", "0", 0);
 
@@ -2940,40 +2974,48 @@ int ZLibDecompress (byte *in, int inlen, byte *out, int outlen, int wbits)
 
 int ZLibCompressChunk(byte *in, int len_in, byte *out, int len_out, int method, int wbits)
 {
-	z_stream zs;
+	static z_stream	zs;
+	static qboolean	zs_initialized = false;
+	static int		zs_method = 0;
+	static int		zs_wbits = 0;
 	int result;
+
+	if (!zs_initialized || zs_method != method || zs_wbits != wbits)
+	{
+		if (zs_initialized)
+		{
+			deflateEnd (&zs);
+			zs_initialized = false;
+		}
+		memset (&zs, 0, sizeof(zs));
+		result = deflateInit2 (&zs, method, Z_DEFLATED, wbits, 9, Z_DEFAULT_STRATEGY);
+		if (result != Z_OK)
+			return -1;
+		zs_initialized = true;
+		zs_method = method;
+		zs_wbits = wbits;
+	}
+	else
+	{
+		result = deflateReset (&zs);
+		if (result != Z_OK)
+		{
+			deflateEnd (&zs);
+			zs_initialized = false;
+			return -1;
+		}
+	}
 
 	zs.next_in = in;
 	zs.avail_in = len_in;
-	zs.total_in = 0;
-
 	zs.next_out = out;
 	zs.avail_out = len_out;
-	zs.total_out = 0;
-
-	zs.msg = NULL;
-	zs.state = NULL;
-	zs.zalloc = Z_NULL;
-	zs.zfree = Z_NULL;
-	zs.opaque = NULL;
-
-	zs.data_type = Z_BINARY;
-	zs.adler = 0;
-	zs.reserved = 0;
-
-	result = deflateInit2 (&zs, method, Z_DEFLATED, wbits, 9, Z_DEFAULT_STRATEGY);
-	if (result != Z_OK)
-		return -1;
 
 	result = deflate(&zs, Z_FINISH);
 	if (result != Z_STREAM_END)
 		return -1;
 
-	result = deflateEnd(&zs);
-	if (result != Z_OK)
-		return -1;
-
-	return zs.total_out;
+	return (int)zs.total_out;
 }
 #endif
 #endif
@@ -3117,18 +3159,15 @@ void Qcommon_Shutdown (void)
 
 void Z_CheckGameLeaks (void)
 {
-	z_memloc_t	*loc, *last;
+	z_gamehdr_t	*hdr;
 
-	loc = last = &z_game_locations;
-
-	if (loc->next)
+	if (z_game_head.next != &z_game_head)
 	{
 		Com_Printf ("Memory leak detected in Game DLL. Leaked blocks: ", LOG_GENERAL|LOG_WARNING);
 
-		while (loc->next)
+		for (hdr = z_game_head.next; hdr != &z_game_head; hdr = hdr->next)
 		{
-			loc = loc->next;
-			Com_Printf ("%p (%d bytes)%s", LOG_GENERAL|LOG_WARNING, loc->address, loc->size, loc->next ? ", " : "");
+			Com_Printf ("%p (%u bytes)%s", LOG_GENERAL|LOG_WARNING, (void *)(hdr + 1), hdr->size, hdr->next != &z_game_head ? ", " : "");
 		}
 		Com_Printf ("\n", LOG_GENERAL|LOG_WARNING);
 	}

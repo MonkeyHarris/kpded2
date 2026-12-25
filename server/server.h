@@ -131,6 +131,11 @@ typedef struct
 	// MH: antilag last trace info
 	int			antilag_lastclient;		// the attacker
 	vec3_t		antilag_lastdelta;		// delta-position of hit
+
+	/* perf fields */
+#if KINGPIN
+	int			snd_underwater;			// cached SV_SoundIndex("world/watr_un.wav")
+#endif
 } server_t;
 
 //qboolean RateLimited (ratelimit_t *limit, int maxCount);
@@ -182,7 +187,7 @@ typedef struct
 	vec3_t	mins;
 	vec3_t	maxs;
 } antilag_state_t;
-#define NUM_ANTILAG_HISTORY 20
+#define NUM_ANTILAG_HISTORY 128
 
 #if KINGPIN
 // MH: compressed/cached download
@@ -394,6 +399,21 @@ typedef struct client_s
 	int				antilag_head;
 	antilag_state_t antilag_history[NUM_ANTILAG_HISTORY];
 	antilag_state_t antilag_saved;
+
+	/* perf fields */
+	int				vis_leafnum;
+	int				vis_cluster;
+	int				vis_area;
+	int				vis_linkcount;
+	vec3_t			vis_origin;
+	byte			awh_last_corner[64];
+	uint16			dirty_ents[64];
+	int				num_dirty_ents;
+	int				msg_ring_cursor;
+	int64			rate_last_us;
+	double			rate_tokens;
+	int64			rate_ewma_us;
+	double			rate_bps_ewma;
 } client_t;
 
 // a client can leave the server in one of four ways:
@@ -960,3 +980,5 @@ extern cvar_t	*g_features;
 
 // MH: game supports variable server FPS (sv_fps) and wants framerate gclient_s field
 #define GMF_VARIABLE_FPS	0x800
+
+#include "sv_perf.h"

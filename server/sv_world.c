@@ -32,7 +32,7 @@ FIXME: this use of "area" is different from the bsp file use
 // (type *)STRUCT_FROM_LINK(link_t *link, type, member)
 // ent = STRUCT_FROM_LINK(link,entity_t,order)
 // FIXME: remove this mess!
-#define	STRUCT_FROM_LINK(l,t,m) ((t *)((byte *)l - (ptrdiff_t)&(((t *)0)->m)))
+#define	STRUCT_FROM_LINK(l,t,m) ((t *)((byte *)(l) - offsetof(t, m)))
 
 #define	EDICT_FROM_AREA(l) STRUCT_FROM_LINK(l,edict_t,area)
 
@@ -477,6 +477,10 @@ void EXPORT SV_LinkEdict (edict_t *ent)
 	}
 	ent->linkcount++;
 
+	// invalidate cached client (leafnum, cluster, area)
+	if (edict_number >= 1 && edict_number <= maxclients->intvalue && svs.clients)
+		svs.clients[edict_number - 1].vis_leafnum = -1;
+
 	if (ent->solid == SOLID_NOT)
 		return;
 
@@ -679,6 +683,7 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 	trace_t		trace;
 	int			headnode;
 	float		*angles;
+	qboolean	antilag_active = AntiLag_IsActive ();
 
 	num = SV_AreaEdicts (clip->boxmins, clip->boxmaxs, touchlist
 		, MAX_EDICTS, AREA_SOLID);
@@ -694,6 +699,12 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 			continue;
 		if (clip->trace.allsolid)
 			return;
+		if (antilag_active && touch->s.number > 0 && touch->s.number <= maxclients->intvalue)
+		{
+			const antilag_virtual_t *v = AntiLag_GetVirtualClient (touch->s.number - 1);
+			if (v && v->active)
+				continue;	// tested below against virtual rewound bounds
+		}
 		if (clip->passedict)
 		{
 		 	if (touch->owner == clip->passedict)
@@ -735,6 +746,81 @@ static void SV_ClipMoveToEntities (moveclip_t *clip )
 		}
 		else if (trace.startsolid)
 			clip->trace.startsolid = true;
+	}
+
+	// test virtually rewound clients without SV_LinkEdict thrashing
+	if (antilag_active)
+	{
+		for (i = 0; i < maxclients->intvalue; i++)
+		{
+			const antilag_virtual_t *v = AntiLag_GetVirtualClient (i);
+			if (!v || !v->active || v->hidden)
+				continue;
+
+			touch = svs.clients[i].edict;
+			if (!touch || touch->solid == SOLID_NOT)
+				continue;
+			if (touch == clip->passedict)
+				continue;
+			if (clip->trace.allsolid)
+				return;
+			if (clip->passedict)
+			{
+				if (touch->owner == clip->passedict)
+					continue;
+				if (clip->passedict->owner == touch)
+					continue;
+			}
+			if ( !(clip->contentmask & CONTENTS_DEADMONSTER)
+			&& (touch->svflags & SVF_DEADMONSTER) )
+				continue;
+
+			// broadphase AABB reject against virtual rewound bounds
+			if (v->absmin[0] > clip->boxmaxs[0]
+			|| v->absmin[1] > clip->boxmaxs[1]
+			|| v->absmin[2] > clip->boxmaxs[2]
+			|| v->absmax[0] < clip->boxmins[0]
+			|| v->absmax[1] < clip->boxmins[1]
+			|| v->absmax[2] < clip->boxmins[2])
+				continue;
+
+			if (touch->solid == SOLID_BSP)
+			{
+				headnode = SV_HullForEntity (touch);
+				angles = touch->s.angles;
+			}
+			else
+			{
+				if (!(clip->contentmask & CONTENTS_MONSTER))
+					continue;
+				headnode = CM_HeadnodeForBox (v->mins, v->maxs);
+				angles = vec3_origin;
+			}
+
+			if (touch->svflags & SVF_MONSTER)
+				trace = CM_TransformedBoxTrace (clip->start, clip->end,
+					clip->mins2, clip->maxs2, headnode, clip->contentmask,
+					(vec_t *)v->origin, angles);
+			else
+				trace = CM_TransformedBoxTrace (clip->start, clip->end,
+					clip->mins, clip->maxs, headnode, clip->contentmask,
+					(vec_t *)v->origin, angles);
+
+			if (trace.allsolid || trace.startsolid ||
+			trace.fraction < clip->trace.fraction)
+			{
+				trace.ent = touch;
+				if (clip->trace.startsolid)
+				{
+					clip->trace = trace;
+					clip->trace.startsolid = true;
+				}
+				else
+					clip->trace = trace;
+			}
+			else if (trace.startsolid)
+				clip->trace.startsolid = true;
+		}
 	}
 }
 
@@ -796,8 +882,15 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	moveclip_t	clip;
 	qboolean	antilag;
 
-	// MH: reset antilag trace info
-	sv.antilag_lastclient = 0;
+	// MH: reset antilag trace info on new shot traces only (preserve across non-MASK_SHOT
+	// helper traces such as victim AI cover probes inside T_Damage before TE_BLOOD is multicast,
+	// and across victim MDX_HitCheck traces).
+	if ((contentmask & MASK_SHOT) == MASK_SHOT
+		&& (!sv_thinking_client || !passedict || passedict == sv_thinking_client->edict))
+	{
+		sv.antilag_lastclient = 0;
+		VectorClear (sv.antilag_lastdelta);
+	}
 
 	if (!mins)
 		mins = vec3_origin;
@@ -817,10 +910,10 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 
 		clip.trace.fraction = 1.0;
 		clip.trace.ent = ge->edicts;
-		FastVectorCopy (*end, clip.trace.endpos);
+		FastVectorCopy (end, clip.trace.endpos);
 		//this is really nasty, attempts to overwrite source in Game DLL. may result in flying players and ents if it uses an origin
 		//directly!! we may even crash here if we are given a write protected start.
-		FastVectorCopy (*end, *start);
+		FastVectorCopy (end, start);
 		sv_tracecount = 0;
 		return clip.trace;
 	}
@@ -863,6 +956,7 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	antilag = sv_antilag->intvalue // antilag enabled
 		&& (contentmask & MASK_SHOT) == MASK_SHOT // probably tracing a shot
 		&& passedict && passedict->s.number > 0 && passedict->s.number <= maxclients->intvalue // for a client
+		&& (!sv_thinking_client || passedict == sv_thinking_client->edict) // prevent victim-ping rewind in MDX_HitCheck
 		&& !(passedict->svflags & SVF_DEADMONSTER) // they aren't dead (skip bloodpool traces)
 		&& VectorCompare(maxs, vec3_origin); // no volume (skip flashlight traces)
 	if (antilag)
@@ -878,5 +972,66 @@ trace_t EXPORT SV_Trace (vec3_t start, vec3_t mins, vec3_t maxs, vec3_t end, edi
 	if (antilag)
 		AntiLag_Finish(&clip.trace);
 
+	return clip.trace;
+}
+
+/*
+==================
+SV_TraceSolidLine
+
+Fast world-only-first point trace against CONTENTS_SOLID for antiwallhack.
+When an opaque world brush blocks the ray, skips SV_AreaEdicts and entity clipping.
+==================
+*/
+trace_t SV_TraceSolidLine (vec3_t start, vec3_t end, edict_t *passedict)
+{
+	int			i;
+	moveclip_t	clip;
+
+	memset (&clip, 0, sizeof(clip));
+
+	// test world BSP first
+	clip.trace = CM_BoxTrace (start, end, vec3_origin, vec3_origin, 0, CONTENTS_SOLID);
+	clip.trace.ent = ge->edicts;
+
+	if (clip.trace.fraction < 1.0f)
+	{
+#if KINGPIN
+		// opaque world brush blocks line of sight even if an alpha bmodel is closer
+		if (!(clip.trace.contents & CONTENTS_ALPHA))
+			return clip.trace;
+#else
+		return clip.trace;
+#endif
+	}
+
+	if (FLOAT_EQ_ZERO (clip.trace.fraction))
+		return clip.trace;
+
+	clip.contentmask = CONTENTS_SOLID;
+	clip.start = start;
+	clip.end = end;
+	clip.mins = vec3_origin;
+	clip.maxs = vec3_origin;
+	clip.passedict = passedict;
+
+	VectorClear (clip.mins2);
+	VectorClear (clip.maxs2);
+
+	for (i = 0; i < 3; i++)
+	{
+		if (end[i] > start[i])
+		{
+			clip.boxmins[i] = start[i] - 1.0f;
+			clip.boxmaxs[i] = end[i] + 1.0f;
+		}
+		else
+		{
+			clip.boxmins[i] = end[i] - 1.0f;
+			clip.boxmaxs[i] = start[i] + 1.0f;
+		}
+	}
+
+	SV_ClipMoveToEntities (&clip);
 	return clip.trace;
 }

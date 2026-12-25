@@ -77,6 +77,7 @@
     <ClCompile Include="qcommon\pmove.c" />
     <ClCompile Include="qcommon\redblack.c" />
     <ClCompile Include="qcommon\unzip.c" />
+    <ClCompile Include="server\sv_antilag.c" />
     <ClCompile Include="server\sv_ccmds.c" />
     <ClCompile Include="server\sv_ents.c" />
     <ClCompile Include="server\sv_game.c" />
@@ -96,6 +97,7 @@
     <ClInclude Include="game\q_shared.h" />
     <ClInclude Include="qcommon\qcommon.h" />
     <ClInclude Include="server\server.h" />
+    <ClInclude Include="server\sv_perf.h" />
     <ClInclude Include="zlib\zlib.h" />
   </ItemGroup>
   <ItemGroup>
